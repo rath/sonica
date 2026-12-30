@@ -80,6 +80,7 @@ impl Drop for Frame {
 
 pub(super) struct AppleEncoder {
     writer: Writer,
+    mux: ffmpeg::AudioMux,
     // Drop the writer before removing its temporary, video-only file.
     temp: tempfile::TempDir,
     size: wgpu::Extent3d,
@@ -90,8 +91,14 @@ pub(super) struct AppleEncoder {
 impl AppleEncoder {
     const DEPTH: usize = 3;
 
-    pub(super) fn new(device: &wgpu::Device, cli: &Cli, bitrate: u64) -> Result<Self> {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        cli: &Cli,
+        input: &Path,
+        bitrate: u64,
+    ) -> Result<Self> {
         let temp = tempfile::Builder::new().prefix("sonica-").tempdir()?;
+        let mux = ffmpeg::AudioMux::start(temp.path(), input, &cli.output)?;
         let path = CString::new(temp.path().join("video.mp4").as_os_str().as_bytes())?;
         // SAFETY: the borrowed Metal device is only used to create the texture
         // cache while the wgpu device guard is live. No queue state is changed.
@@ -117,6 +124,7 @@ impl AppleEncoder {
 
         Ok(Self {
             writer: Writer(writer),
+            mux,
             temp,
             size: wgpu::Extent3d {
                 width: cli.width,
@@ -216,13 +224,7 @@ impl AppleEncoder {
         Ok(())
     }
 
-    pub(super) fn finish(
-        mut self,
-        device: &wgpu::Device,
-        expected: usize,
-        input: &Path,
-        output: &Path,
-    ) -> Result<()> {
+    pub(super) fn finish(mut self, device: &wgpu::Device, expected: usize) -> Result<()> {
         while !self.pending.is_empty() {
             self.append_oldest(device)?;
         }
@@ -236,6 +238,6 @@ impl AppleEncoder {
             sonica_av_finish(self.writer.0.as_ptr(), err, cap).then_some(())
         })?;
         drop(self.writer);
-        ffmpeg::mux_audio(&self.temp.path().join("video.mp4"), input, output)
+        self.mux.finish(&self.temp.path().join("video.mp4"))
     }
 }

@@ -646,7 +646,7 @@ fn main() -> Result<()> {
 
     // 10. Finish encoding
     log::info!("Finishing encoding...");
-    encoder.finish(&gpu, total_frames, input, &cli.output)?;
+    encoder.finish(&gpu, total_frames)?;
 
     log::info!("Done! Output: {}", cli.output.display());
     Ok(())

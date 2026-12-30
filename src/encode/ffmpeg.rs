@@ -294,23 +294,56 @@ impl FfmpegEncoder {
     }
 }
 
-/// The hardware writer already compressed the video. Copy that stream
-/// verbatim and use the same AAC path as the portable encoder.
+/// Encode AAC alongside the Metal render. The final mux then only copies
+/// compressed packets, with no raw frames and no serial audio encode.
 #[cfg(target_os = "macos")]
-pub fn mux_audio(video: &Path, input_audio: &Path, output_path: &Path) -> Result<()> {
-    let output = Output::new(output_path, input_audio)?;
-    let mut args = common_args();
-    args.extend([
-        "-i".into(),
-        video.as_os_str().to_owned(),
-        "-i".into(),
-        input_audio.as_os_str().to_owned(),
-        "-c:v".into(),
-        "copy".into(),
-    ]);
-    append_output(&mut args, &output.temp);
-    Ffmpeg::spawn(&args, false)?.wait()?;
-    output.publish()
+pub(super) struct AudioMux {
+    process: Ffmpeg,
+    audio: PathBuf,
+    output: Output,
+}
+
+#[cfg(target_os = "macos")]
+impl AudioMux {
+    pub(super) fn start(dir: &Path, input: &Path, destination: &Path) -> Result<Self> {
+        let output = Output::new(destination, input)?;
+        let audio = dir.join("audio.m4a");
+        let mut args = common_args();
+        args.extend([
+            "-i".into(),
+            input.as_os_str().to_owned(),
+            "-map".into(),
+            "0:a:0".into(),
+        ]);
+        append_aac(&mut args);
+        args.push(audio.as_os_str().to_owned());
+        let process = Ffmpeg::spawn(&args, false)?;
+        Ok(Self {
+            process,
+            audio,
+            output,
+        })
+    }
+
+    pub(super) fn finish(mut self, video: &Path) -> Result<()> {
+        self.process.wait().context("Failed to encode AAC audio")?;
+        let mut args = common_args();
+        args.extend([
+            "-i".into(),
+            video.as_os_str().to_owned(),
+            "-i".into(),
+            self.audio.as_os_str().to_owned(),
+            "-c".into(),
+            "copy".into(),
+        ]);
+        append_output(&mut args, &self.output.temp);
+        Ffmpeg::spawn(&args, false)?.wait()?;
+        self.output.publish()
+    }
+}
+
+fn append_aac(args: &mut Vec<OsString>) {
+    args.extend(["-c:a", "aac", "-b:a", "192k"].map(OsString::from));
 }
 
 fn common_args() -> Vec<OsString> {
@@ -330,10 +363,6 @@ fn append_output(args: &mut Vec<OsString>, output: &Path) {
         "0:v:0".into(),
         "-map".into(),
         "1:a:0".into(),
-        "-c:a".into(),
-        "aac".into(),
-        "-b:a".into(),
-        "192k".into(),
         output.as_os_str().to_owned(),
     ]);
 }
@@ -376,6 +405,7 @@ fn build_args(
         args.extend([OsString::from("-crf"), OsString::from(crf.to_string())]);
         args.extend([OsString::from("-preset"), OsString::from("medium")]);
     }
+    append_aac(&mut args);
     append_output(&mut args, output_path);
     args
 }
@@ -591,7 +621,10 @@ mod tests {
         #[cfg(target_os = "macos")]
         {
             let muxed = dir.path().join("muxed.mp4");
-            mux_audio(&output, &input, &muxed).unwrap();
+            AudioMux::start(dir.path(), &input, &muxed)
+                .unwrap()
+                .finish(&output)
+                .unwrap();
             assert_eq!(decode(&muxed), pixels);
         }
     }

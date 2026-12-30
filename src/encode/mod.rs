@@ -64,6 +64,7 @@ impl Encoder {
             return Ok(Self(Backend::Apple(apple::AppleEncoder::new(
                 &gpu.device,
                 cli,
+                input,
                 bitrate,
             )?)));
         }
@@ -131,13 +132,7 @@ impl Encoder {
         Ok(())
     }
 
-    pub fn finish(
-        self,
-        gpu: &GpuContext,
-        expected: usize,
-        _input: &Path,
-        _output: &Path,
-    ) -> Result<()> {
+    pub fn finish(self, gpu: &GpuContext, expected: usize) -> Result<()> {
         match self.0 {
             Backend::Ffmpeg(mut out) => {
                 while out.ring.collect_oldest(gpu, &mut out.pixels)? {
@@ -146,7 +141,7 @@ impl Encoder {
                 out.encoder.finish(expected)
             }
             #[cfg(target_os = "macos")]
-            Backend::Apple(out) => out.finish(&gpu.device, expected, _input, _output),
+            Backend::Apple(out) => out.finish(&gpu.device, expected),
         }
     }
 }
