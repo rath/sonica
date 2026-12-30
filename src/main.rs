@@ -215,13 +215,6 @@ fn main() -> Result<()> {
         }
     }
 
-    // Validate once, after the merge, so config-sourced values get the same
-    // checks as CLI-passed ones.
-    cli::validate(&cli)?;
-    if cli.native_codec() && !cli.transcribe_only && from_command_line(&matches, "crf") {
-        anyhow::bail!("AVFoundation does not support --crf. Use --bitrate or the system default.");
-    }
-
     // List templates mode. Prints the name you pass to -t, not the manifest's
     // display name, which is not a valid value for the flag.
     if cli.list_templates {
@@ -243,6 +236,13 @@ fn main() -> Result<()> {
             println!("  {name:<22} {expansion}");
         }
         return Ok(());
+    }
+
+    // Validate once, after the merge, so config-sourced values get the same
+    // checks as CLI-passed ones.
+    cli::validate(&cli)?;
+    if cli.native_codec() && !cli.transcribe_only && from_command_line(&matches, "crf") {
+        anyhow::bail!("AVFoundation does not support --crf. Use --bitrate or the system default.");
     }
 
     // Fail on unknown effect names now rather than warning mid-render and
@@ -392,7 +392,11 @@ fn main() -> Result<()> {
     // 4. Initialize GPU
     log::info!("Initializing GPU...");
     let gpu = GpuContext::new(cli.backend.as_deref())?;
-    let output_format = if cli.native_codec() { encode::NATIVE_FORMAT } else { TEXTURE_FORMAT };
+    let output_format = if cli.native_codec() {
+        encode::NATIVE_FORMAT
+    } else {
+        TEXTURE_FORMAT
+    };
     let pp_chain = PostProcessChain::new(
         &gpu.device, cli.width, cli.height, &effects, output_format,
     )?;

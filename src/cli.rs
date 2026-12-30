@@ -369,6 +369,25 @@ mod tests {
     }
 
     #[test]
+    fn native_output_is_explicit_and_platform_checked() {
+        let mut cli = cli_from(&["sonica", "track.wav", "--codec", "h264_avfoundation"]);
+        assert_eq!(validate(&cli).is_ok(), cfg!(target_os = "macos"));
+        cli.width = 321;
+        assert!(validate(&cli).is_err());
+        cli.width = 320;
+        cli.output = "out.webm".into();
+        assert!(validate(&cli).is_err());
+        cli.output = "out.mp4".into();
+        cli.backend = Some("vulkan".into());
+        assert!(validate(&cli).is_err());
+        cli.backend = None;
+        cli.pix_fmt = "yuv444p".into();
+        assert!(validate(&cli).is_err());
+        cli.codec = "h264_videotoolbox".into();
+        assert!(!cli.native_codec());
+    }
+
+    #[test]
     fn defaults_pass_validation() {
         validate(&cli_from(&["sonica", "track.wav"])).unwrap();
     }
