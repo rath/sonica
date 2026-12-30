@@ -1,0 +1,231 @@
+//! Exercise the shipped CLI, including GPU rendering, encoding and final mux.
+use anyhow::{ensure, Context, Result};
+use serde_json::Value;
+use std::{fs, process::Command};
+
+fn run(command: &mut Command) -> Result<Vec<u8>> {
+    let output = command
+        .output()
+        .with_context(|| format!("Starting {command:?}"))?;
+    ensure!(
+        output.status.success(),
+        "{command:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(output.stdout)
+}
+
+fn seconds(value: &Value) -> Result<f64> {
+    Ok(value
+        .as_str()
+        .context("missing stream or frame timestamp")?
+        .parse()?)
+}
+
+fn check_pipeline<const WIDTH: usize>(
+    codec: &str,
+    expected_codec: &str,
+    effects: &str,
+) -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().canonicalize()?;
+    // 7.1 frame intervals. The last frame must survive both ring drain and mux.
+    run(Command::new("ffmpeg")
+        .current_dir(&dir)
+        .args(["-v", "error", "-f", "lavfi"])
+        .args(["-i", "sine=sample_rate=48000:duration=0.71", "tone.wav"]))?;
+
+    // Encode the frame number in red. A valid timeline alone would not catch
+    // stale, duplicated or swapped textures with freshly assigned timestamps.
+    fs::write(
+        dir.join("manifest.json"),
+        r#"{"name":"ramp","display_name":"Ramp","shaders":{"fragment":"main.wgsl"}}"#,
+    )?;
+    fs::write(
+        dir.join("main.wgsl"),
+        r#"// #import "common.wgsl"
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let red = 0.15 + 0.10 * f32(u.frame);
+    return vec4<f32>(red * red, 0.02, 0.25, 1.0);
+}
+"#,
+    )?;
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_sonica"));
+    cli.current_dir(&dir)
+        .args(["tone.wav", "-o", "out.mp4", "-t"])
+        .arg(&dir)
+        .args([
+            "--width",
+            &WIDTH.to_string(),
+            "--height",
+            "192",
+            "--fps",
+            "10",
+        ])
+        .args(["--codec", codec, "--effects", effects])
+        .args(["--title", "SONICA", "--show-time"]);
+    if codec.ends_with("_avfoundation") {
+        cli.args(["--bitrate", "3M"]);
+    }
+    #[cfg(feature = "subtitles")]
+    {
+        fs::write(
+            dir.join("cue.srt"),
+            "1\n00:00:00,250 --> 00:00:00,550\nCAPTION\n\n",
+        )?;
+        cli.args(["--subtitle-file", "cue.srt"]).args([
+            "--subtitle-margin-bottom",
+            "0.25",
+            "--subtitle-font-size",
+            "24",
+        ]);
+    }
+    run(&mut cli)?;
+
+    let fields =
+        "stream=codec_name,duration,width,height:frame=media_type,best_effort_timestamp_time";
+    let probe = run(Command::new("ffprobe").current_dir(&dir).args([
+        "-v",
+        "error",
+        "-of",
+        "json",
+        "-show_entries",
+        fields,
+        "out.mp4",
+    ]))?;
+    let probe: Value = serde_json::from_slice(&probe)?;
+    let video = &probe["streams"][0];
+    let audio = &probe["streams"][1];
+    assert_eq!(video["codec_name"], expected_codec);
+    assert_eq!(
+        (video["width"].as_u64(), video["height"].as_u64()),
+        (Some(WIDTH as u64), Some(192))
+    );
+    assert!(
+        (seconds(&video["duration"])? - 0.8).abs() < 0.005,
+        "{video}"
+    );
+    assert_eq!(audio["codec_name"], "aac");
+    assert!(
+        (seconds(&audio["duration"])? - 0.71).abs() < 0.03,
+        "{audio}"
+    );
+    let frames: Vec<_> = probe["frames"]
+        .as_array()
+        .context("missing frames")?
+        .iter()
+        .filter(|f| f["media_type"] == "video")
+        .collect();
+    assert_eq!(frames.len(), 8);
+
+    // Decode without duplicating frames.
+    let pixels = run(Command::new("ffmpeg")
+        .current_dir(&dir)
+        .args(["-v", "error", "-i", "out.mp4", "-map", "0:v:0"])
+        .args(["-fps_mode", "passthrough", "-pix_fmt", "rgb24"])
+        .args(["-f", "rawvideo", "pipe:1"]))?;
+    let row = WIDTH * 3;
+    assert_eq!(pixels.len(), 8 * row * 192);
+    let mut previous = 0;
+    for (i, frame) in pixels.chunks_exact(row * 192).enumerate() {
+        let pts = seconds(&frames[i]["best_effort_timestamp_time"])?;
+        assert!((pts - i as f64 / 10.0).abs() < 0.005, "frame {i}: {pts}");
+        let center = 96 * row + WIDTH / 2 * 3;
+        let red = frame[center];
+        assert!(
+            red.saturating_sub(previous) > 10,
+            "{codec} frame {i}: red {previous} -> {red}"
+        );
+        previous = red;
+        let blue = frame[center + 2];
+        assert!((115..=160).contains(&blue), "incorrect blue channel at {i}");
+        assert_eq!(
+            blue.saturating_sub(frame[2]) > 20,
+            effects != "none",
+            "unexpected vignette at {i}"
+        );
+        let text = |rows: &[u8]| {
+            rows.as_chunks::<3>()
+                .0
+                .iter()
+                .filter(|p| p[1] > 175)
+                .count()
+                > 15
+        };
+        assert!(text(&frame[..48 * row]), "missing title at {i}");
+        assert!(text(&frame[160 * row..]), "missing time at {i}");
+        #[cfg(feature = "subtitles")]
+        assert_eq!(
+            text(&frame[100 * row..148 * row]),
+            (3..=5).contains(&i),
+            "caption at {i}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU, FFmpeg with libx264 and ffprobe"]
+fn ffmpeg_pipeline() -> Result<()> {
+    // 352 pixels require row packing, 384 allow direct mapped writes.
+    check_pipeline::<352>("libx264", "h264", "vignette,vignette")?;
+    check_pipeline::<384>("libx264", "h264", "vignette")
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Metal, AVFoundation H.264/HEVC, FFmpeg and ffprobe"]
+fn avfoundation_pipeline() -> Result<()> {
+    check_pipeline::<352>("h264_avfoundation", "h264", "none")?;
+    check_pipeline::<352>("hevc_avfoundation", "hevc", "vignette,vignette")
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Metal, AVFoundation H.264, FFmpeg and ffprobe"]
+fn single_frame_has_one_frame_duration() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    run(Command::new("ffmpeg").current_dir(dir.path()).args([
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=r=48000:d=0.02",
+        "short.wav",
+    ]))?;
+    run(Command::new(env!("CARGO_BIN_EXE_sonica"))
+        .current_dir(dir.path())
+        .args([
+            "short.wav",
+            "-t",
+            "all",
+            "--effects",
+            "none",
+            "--codec",
+            "h264_avfoundation",
+        ])
+        .args([
+            "--width", "320", "--height", "192", "--fps", "30", "-o", "one.mp4",
+        ]))?;
+    let output = run(Command::new("ffprobe").current_dir(dir.path()).args([
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=duration,nb_frames",
+        "-of",
+        "json",
+        "one.mp4",
+    ]))?;
+    let probe: Value = serde_json::from_slice(&output)?;
+    let video = &probe["streams"][0];
+    assert_eq!(video["nb_frames"], "1");
+    assert!(
+        (seconds(&video["duration"])? - 1.0 / 30.0).abs() < 0.001,
+        "{video}"
+    );
+    Ok(())
+}

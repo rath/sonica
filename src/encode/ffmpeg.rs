@@ -606,7 +606,7 @@ mod tests {
         };
         let pixels = decode(&output);
         assert_eq!(pixels.len(), 16 * 16 * 5);
-        let shades: Vec<_> = pixels.chunks_exact(16 * 16).map(|slice| slice[0]).collect();
+        let shades: Vec<_> = pixels.iter().step_by(16 * 16).copied().collect();
         assert!(shades.windows(2).all(|w| w[0] < w[1]));
         #[cfg(target_os = "macos")]
         {
