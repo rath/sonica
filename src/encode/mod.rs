@@ -36,7 +36,17 @@ struct Portable {
     encoder: ffmpeg::FfmpegEncoder,
     views: FrameViews,
     ring: ReadbackRing,
-    pixels: Vec<u8>,
+}
+
+impl Portable {
+    fn drain_one(&mut self, gpu: &GpuContext) -> Result<bool> {
+        let Some(pixels) = self.ring.collect_oldest(gpu)? else {
+            return Ok(false);
+        };
+        let recycled = self.encoder.write_frame(pixels)?;
+        self.ring.recycle(recycled);
+        Ok(true)
+    }
 }
 
 pub struct Encoder(Backend);
@@ -89,7 +99,6 @@ impl Encoder {
             encoder,
             views: FrameViews::new(scene),
             ring,
-            pixels: Vec::new(),
         }))))
     }
 
@@ -115,11 +124,7 @@ impl Encoder {
         match &mut self.0 {
             Backend::Ffmpeg(out) => {
                 if !out.ring.has_free_slot() {
-                    ensure!(
-                        out.ring.collect_oldest(gpu, &mut out.pixels)?,
-                        "Readback ring empty"
-                    );
-                    out.encoder.write_frame(&mut out.pixels)?;
+                    ensure!(out.drain_one(gpu)?, "Readback ring empty");
                 }
                 record(&mut commands, &out.views)?;
                 out.ring
@@ -135,9 +140,7 @@ impl Encoder {
     pub fn finish(self, gpu: &GpuContext, expected: usize) -> Result<()> {
         match self.0 {
             Backend::Ffmpeg(mut out) => {
-                while out.ring.collect_oldest(gpu, &mut out.pixels)? {
-                    out.encoder.write_frame(&mut out.pixels)?;
-                }
+                while out.drain_one(gpu)? {}
                 out.encoder.finish(expected)
             }
             #[cfg(target_os = "macos")]

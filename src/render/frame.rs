@@ -84,8 +84,47 @@ pub fn collect<T>(device: &wgpu::Device, receiver: &Receiver<T>) -> Result<T> {
     }
 }
 
+/// A mapped staging buffer can go straight to the pipe when its rows have
+/// no padding. Other widths need one tightly packed allocation per owner.
+pub enum Pixels {
+    Mapped(wgpu::Buffer),
+    Packed(Vec<u8>),
+}
+
+impl Pixels {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Mapped(buffer) => buffer.size() as usize,
+            Self::Packed(bytes) => bytes.len(),
+        }
+    }
+
+    /// A mapped buffer cannot be reused by the GPU until write_all returns
+    /// and the mapped view has been dropped.
+    pub fn write_to(&mut self, writer: &mut impl std::io::Write) -> std::io::Result<()> {
+        match self {
+            Self::Mapped(buffer) => {
+                let bytes = buffer
+                    .slice(..)
+                    .get_mapped_range()
+                    .map_err(std::io::Error::other)?;
+                let result = writer.write_all(&bytes);
+                drop(bytes);
+                buffer.unmap();
+                result
+            }
+            Self::Packed(bytes) => {
+                writer.write_all(bytes)?;
+                bytes.clear();
+                Ok(())
+            }
+        }
+    }
+}
+
 pub struct ReadbackRing {
-    buffers: [wgpu::Buffer; FRAME_LAG],
+    free: Vec<wgpu::Buffer>,
+    packed: Vec<u8>,
     pending: VecDeque<PendingReadback>,
     row_bytes: u32,
     stride: u32,
@@ -93,7 +132,7 @@ pub struct ReadbackRing {
 }
 
 struct PendingReadback {
-    slot: usize,
+    buffer: wgpu::Buffer,
     receiver: Receiver<Result<(), wgpu::BufferAsyncError>>,
 }
 
@@ -108,16 +147,22 @@ impl ReadbackRing {
             size <= device.limits().max_buffer_size,
             "Frame exceeds the GPU staging buffer limit"
         );
-        let buffers = std::array::from_fn(|_| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("readback_buffer"),
-                size,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
+        // The writer can own one additional mapped buffer. No frame-sized
+        // host allocations are needed for the aligned case.
+        let count = FRAME_LAG + usize::from(row_bytes == stride);
+        let free = (0..count)
+            .map(|_| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("readback_buffer"),
+                    size,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                })
             })
-        });
+            .collect();
         Ok(Self {
-            buffers,
+            free,
+            packed: Vec::new(),
             pending: VecDeque::with_capacity(FRAME_LAG),
             row_bytes,
             stride,
@@ -135,12 +180,11 @@ impl ReadbackRing {
         texture: &wgpu::Texture,
     ) -> Result<()> {
         anyhow::ensure!(self.has_free_slot(), "Readback ring exhausted");
-        let slot = self.pending.back().map_or(0, |p| (p.slot + 1) % FRAME_LAG);
-        let buffer = &self.buffers[slot];
+        let buffer = self.free.pop().context("Missing recycled staging buffer")?;
         encoder.copy_texture_to_buffer(
             texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
-                buffer,
+                buffer: &buffer,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(self.stride),
@@ -150,31 +194,39 @@ impl ReadbackRing {
             texture.size(),
         );
         let (sender, receiver) = std::sync::mpsc::channel();
-        encoder.map_buffer_on_submit(buffer, wgpu::MapMode::Read, .., move |result| {
+        encoder.map_buffer_on_submit(&buffer, wgpu::MapMode::Read, .., move |result| {
             let _ = sender.send(result);
         });
-        self.pending.push_back(PendingReadback { slot, receiver });
+        self.pending.push_back(PendingReadback { buffer, receiver });
         Ok(())
     }
 
-    pub fn collect_oldest(&mut self, gpu: &GpuContext, out: &mut Vec<u8>) -> Result<bool> {
+    pub fn collect_oldest(&mut self, gpu: &GpuContext) -> Result<Option<Pixels>> {
         let Some(pending) = self.pending.pop_front() else {
-            return Ok(false);
+            return Ok(None);
         };
         collect(&gpu.device, &pending.receiver)?.context("Failed to map rendered frame")?;
-        let buffer = &self.buffers[pending.slot];
-        let data = buffer.slice(..).get_mapped_range()?;
-        out.clear();
-        out.reserve(self.row_bytes as usize * self.height as usize);
+        let buffer = pending.buffer;
         if self.row_bytes == self.stride {
-            out.extend_from_slice(&data);
-        } else {
-            for row in data.chunks_exact(self.stride as usize) {
-                out.extend_from_slice(&row[..self.row_bytes as usize]);
-            }
+            return Ok(Some(Pixels::Mapped(buffer)));
+        }
+
+        let data = buffer.slice(..).get_mapped_range()?;
+        let mut packed = std::mem::take(&mut self.packed);
+        packed.reserve(self.row_bytes as usize * self.height as usize);
+        for row in data.chunks_exact(self.stride as usize) {
+            packed.extend_from_slice(&row[..self.row_bytes as usize]);
         }
         drop(data);
         buffer.unmap();
-        Ok(true)
+        self.free.push(buffer);
+        Ok(Some(Pixels::Packed(packed)))
+    }
+
+    pub fn recycle(&mut self, pixels: Pixels) {
+        match pixels {
+            Pixels::Mapped(buffer) => self.free.push(buffer),
+            Pixels::Packed(bytes) => self.packed = bytes,
+        }
     }
 }

@@ -1,3 +1,4 @@
+use crate::render::frame::Pixels;
 use anyhow::{ensure, Context, Result};
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
@@ -7,28 +8,27 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 use tempfile::TempPath;
 
-/// The render loop owns one RGBA allocation and the writer owns the other.
-/// Exchanging buffers bounds the queue even if FFmpeg falls behind the GPU.
+/// Transfer exclusive ownership of a completed frame to the pipe, then
+/// return the previous frame's storage to the render loop for reuse.
 struct FramePipe {
-    send: SyncSender<Vec<u8>>,
-    recycled: Receiver<Vec<u8>>,
+    send: SyncSender<Pixels>,
+    recycled: Receiver<Pixels>,
     worker: JoinHandle<io::Result<usize>>,
 }
 
 impl FramePipe {
     fn start(mut stdin: impl Write + Send + 'static) -> io::Result<Self> {
-        let (send, frames) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (send, frames) = mpsc::sync_channel::<Pixels>(1);
         let (recycle, recycled) = mpsc::sync_channel(2);
         let worker = thread::Builder::new()
             .name("ffmpeg-stdin".into())
             .spawn(move || {
                 let mut count = 0;
                 // The first submission can return immediately with a fresh spare.
-                let _ = recycle.send(Vec::new());
+                let _ = recycle.send(Pixels::Packed(Vec::new()));
                 for mut frame in frames {
-                    stdin.write_all(&frame)?;
+                    frame.write_to(&mut stdin)?;
                     count += 1;
-                    frame.clear();
                     if recycle.send(frame).is_err() {
                         break;
                     }
@@ -43,17 +43,9 @@ impl FramePipe {
     }
 
     /// A disconnected channel means the caller must join for the actual error.
-    fn exchange(&self, pixels: &mut Vec<u8>) -> bool {
-        if self.send.send(std::mem::take(pixels)).is_err() {
-            return false;
-        }
-        match self.recycled.recv() {
-            Ok(empty) => {
-                *pixels = empty;
-                true
-            }
-            Err(_) => false,
-        }
+    fn exchange(&self, pixels: Pixels) -> Option<Pixels> {
+        self.send.send(pixels).ok()?;
+        self.recycled.recv().ok()
     }
 
     fn finish(self) -> Result<usize> {
@@ -265,7 +257,7 @@ impl FfmpegEncoder {
         })
     }
 
-    pub fn write_frame(&mut self, pixels: &mut Vec<u8>) -> Result<()> {
+    pub fn write_frame(&mut self, pixels: Pixels) -> Result<Pixels> {
         ensure!(
             pixels.len() == self.frame_bytes,
             "Frame buffer is {} bytes, but FFmpeg expects {} bytes per RGBA frame",
@@ -277,11 +269,11 @@ impl FfmpegEncoder {
             .pipe
             .as_ref()
             .context("FFmpeg encoder already stopped")?;
-        if !pipe.exchange(pixels) {
-            self.process.wait()?;
-            anyhow::bail!("FFmpeg stopped accepting frames");
+        if let Some(recycled) = pipe.exchange(pixels) {
+            return Ok(recycled);
         }
-        Ok(())
+        self.process.wait()?;
+        anyhow::bail!("FFmpeg stopped accepting frames")
     }
 
     pub fn finish(mut self, expected_frames: usize) -> Result<()> {
@@ -475,7 +467,10 @@ mod tests {
                 addresses[n] = buffer.as_ptr();
             }
             assert_eq!(buffer.as_ptr(), addresses[n % 2]);
-            assert!(pipe.exchange(&mut buffer));
+            let Some(Pixels::Packed(empty)) = pipe.exchange(Pixels::Packed(buffer)) else {
+                panic!("Writer stopped recycling packed buffers");
+            };
+            buffer = empty;
             assert!(buffer.is_empty());
         }
         assert_ne!(addresses[0], addresses[1]);
@@ -485,10 +480,8 @@ mod tests {
     #[test]
     fn writer_failure_unblocks_producer_and_surfaces_on_join() {
         let pipe = FramePipe::start(io::Cursor::new([0u8; 0])).unwrap();
-        let mut frame = vec![0; 16];
-        assert!(pipe.exchange(&mut frame));
-        frame.resize(16, 1);
-        assert!(!pipe.exchange(&mut frame));
+        assert!(pipe.exchange(Pixels::Packed(vec![0; 16])).is_some());
+        assert!(pipe.exchange(Pixels::Packed(vec![1; 16])).is_none());
         let err = pipe.finish().unwrap_err();
         assert_eq!(
             err.downcast_ref::<io::Error>().unwrap().kind(),
@@ -564,25 +557,22 @@ mod tests {
             .unwrap()
         };
         fs::write(&output, b"previous render").unwrap();
-        let mut frame = Vec::new();
+        let frame = |color| Pixels::Packed(vec![color; 16 * 16 * 4]);
         {
             let mut cancelled = open();
-            assert!(cancelled.write_frame(&mut frame).is_err());
-            frame.resize(16 * 16 * 4, 255);
-            cancelled.write_frame(&mut frame).unwrap();
+            assert!(cancelled.write_frame(Pixels::Packed(vec![])).is_err());
+            cancelled.write_frame(frame(255)).unwrap();
         }
         assert_eq!(fs::read(&output).unwrap(), b"previous render");
 
         let mut incomplete = open();
-        frame.resize(16 * 16 * 4, 0);
-        incomplete.write_frame(&mut frame).unwrap();
+        incomplete.write_frame(frame(0)).unwrap();
         assert!(incomplete.finish(5).is_err());
         assert_eq!(fs::read(&output).unwrap(), b"previous render");
 
         let mut encoder = open();
         for n in 0..5 {
-            frame.resize(16 * 16 * 4, n * 50);
-            encoder.write_frame(&mut frame).unwrap();
+            encoder.write_frame(frame(n * 50)).unwrap();
         }
         encoder.finish(5).unwrap();
         let decode = |path: &Path| {
