@@ -26,7 +26,7 @@ pub fn target(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureVi
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
+            view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
         })
         .create_view(&Default::default())
 }
@@ -84,16 +84,6 @@ pub fn collect<T>(device: &wgpu::Device, receiver: &Receiver<T>) -> Result<T> {
     }
 }
 
-/// Identifies a queued render so the CPU can composite overlays onto the
-/// correct frame when its pixels finally read back.
-#[derive(Clone, Copy, Debug)]
-pub struct FrameStamp {
-    /// Frame number within the whole render (matches the loop index order).
-    pub index: u32,
-    /// Timestamp of this frame's audio slice, in seconds.
-    pub time: f32,
-}
-
 pub struct ReadbackRing {
     buffers: [wgpu::Buffer; FRAME_LAG],
     pending: VecDeque<PendingReadback>,
@@ -105,7 +95,6 @@ pub struct ReadbackRing {
 struct PendingReadback {
     slot: usize,
     receiver: Receiver<Result<(), wgpu::BufferAsyncError>>,
-    stamp: FrameStamp,
 }
 
 impl ReadbackRing {
@@ -144,7 +133,6 @@ impl ReadbackRing {
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         texture: &wgpu::Texture,
-        stamp: FrameStamp,
     ) -> Result<()> {
         anyhow::ensure!(self.has_free_slot(), "Readback ring exhausted");
         let slot = self.pending.back().map_or(0, |p| (p.slot + 1) % FRAME_LAG);
@@ -165,21 +153,13 @@ impl ReadbackRing {
         encoder.map_buffer_on_submit(buffer, wgpu::MapMode::Read, .., move |result| {
             let _ = sender.send(result);
         });
-        self.pending.push_back(PendingReadback {
-            slot,
-            receiver,
-            stamp,
-        });
+        self.pending.push_back(PendingReadback { slot, receiver });
         Ok(())
     }
 
-    pub fn collect_oldest(
-        &mut self,
-        gpu: &GpuContext,
-        out: &mut Vec<u8>,
-    ) -> Result<Option<FrameStamp>> {
+    pub fn collect_oldest(&mut self, gpu: &GpuContext, out: &mut Vec<u8>) -> Result<bool> {
         let Some(pending) = self.pending.pop_front() else {
-            return Ok(None);
+            return Ok(false);
         };
         collect(&gpu.device, &pending.receiver)?.context("Failed to map rendered frame")?;
         let buffer = &self.buffers[pending.slot];
@@ -195,6 +175,6 @@ impl ReadbackRing {
         }
         drop(data);
         buffer.unmap();
-        Ok(Some(pending.stamp))
+        Ok(true)
     }
 }

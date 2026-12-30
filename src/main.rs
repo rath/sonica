@@ -16,7 +16,8 @@ use std::collections::HashMap;
 use cli::Cli;
 use render::gpu::GpuContext;
 use render::pipeline::{ComputePipelineWrapper, FrameUniforms, RenderPipeline};
-use render::frame::{self, FrameStamp, ReadbackRing, TEXTURE_FORMAT};
+use render::frame::{self, ReadbackRing, TEXTURE_FORMAT};
+use render::overlay::{OverlayBatch, OverlayRenderer};
 use render::postprocess::PostProcessChain;
 use render::text::{load_font_from_url, TextOverlay};
 use encode::ffmpeg::FfmpegEncoder;
@@ -597,12 +598,9 @@ fn main() -> Result<()> {
             .progress_chars("=>-"),
     );
 
-
-
-
     let mut current_slot_idx = 0;
 
-    let emitters = FrameEmitters {
+    let labels = FrameLabels {
         title: cli.title.as_deref(),
         show_time: cli.show_time,
         overlay: text_overlay.as_ref(),
@@ -612,6 +610,18 @@ fn main() -> Result<()> {
         height: cli.height,
     };
 
+    let mut batch = OverlayBatch::default();
+    let mut overlay_pass = if labels.enabled() {
+        // Blend in the encoded color space used by font colors and alpha.
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let view = pp_chain.output().create_view(&wgpu::TextureViewDescriptor {
+            format: Some(format),
+            ..Default::default()
+        });
+        Some((OverlayRenderer::new(&gpu.device, format)?, view))
+    } else {
+        None
+    };
     let mut ring = ReadbackRing::new(&gpu.device, pp_chain.output())?;
     let mut pixels = Vec::new();
 
@@ -625,14 +635,9 @@ fn main() -> Result<()> {
         }
         let slot = &slots[current_slot_idx];
 
-        // Drain the ring to a free slot; collect_oldest returns frames in
-        // submission order, so stamp.index matches frame_idx.
-        while !ring.has_free_slot() {
-            let stamp = ring.collect_oldest(&gpu, &mut pixels)?;
-            let stamp = stamp.ok_or_else(|| anyhow::anyhow!(
-                "Readback ring inconsistent: pending frame disappeared"
-            ))?;
-            emitters.emit(stamp, &mut pixels, &mut encoder, &pb)?;
+        if !ring.has_free_slot() {
+            anyhow::ensure!(ring.collect_oldest(&gpu, &mut pixels)?, "Readback ring empty");
+            encoder.write_frame(&mut pixels)?;
         }
 
         // Update uniforms
@@ -654,17 +659,17 @@ fn main() -> Result<()> {
             &mut commands, "template", &target, &slot.pipeline.pipeline, &slot.bind_group,
         );
         pp_chain.run(&mut commands, &gpu.queue, frame.time);
-        let stamp = FrameStamp {
-            index: frame_idx as u32,
-            time: frame.time,
-        };
-        ring.queue_readback(&mut commands, pp_chain.output(), stamp)?;
+        if let Some((pass, view)) = &mut overlay_pass {
+            labels.compose(&mut batch, frame.time);
+            pass.draw(&gpu.device, &gpu.queue, &mut commands, view, &mut batch)?;
+        }
+        ring.queue_readback(&mut commands, pp_chain.output())?;
         gpu.queue.submit([commands.finish()]);
+        pb.inc(1);
     }
 
-    // Drain any frames still queued when the audio ran out
-    while let Some(stamp) = ring.collect_oldest(&gpu, &mut pixels)? {
-        emitters.emit(stamp, &mut pixels, &mut encoder, &pb)?;
+    while ring.collect_oldest(&gpu, &mut pixels)? {
+        encoder.write_frame(&mut pixels)?;
     }
 
     pb.finish_with_message("Rendering complete");
@@ -677,9 +682,8 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Context needed to composite a finished frame on the CPU and hand it to
-/// ffmpeg, captured once so both collect sites share the emission logic.
-struct FrameEmitters<'a> {
+/// Queue text and subtitles against the current frame's audio timestamp.
+struct FrameLabels<'a> {
     title: Option<&'a str>,
     show_time: bool,
     overlay: Option<&'a TextOverlay>,
@@ -689,8 +693,16 @@ struct FrameEmitters<'a> {
     height: u32,
 }
 
-impl FrameEmitters<'_> {
-    fn emit(&self, stamp: FrameStamp, pixels: &mut Vec<u8>, encoder: &mut FfmpegEncoder, pb: &indicatif::ProgressBar) -> Result<()> {
+impl FrameLabels<'_> {
+    fn enabled(&self) -> bool {
+        #[cfg(feature = "subtitles")]
+        if self.subtitle.is_some() {
+            return true;
+        }
+        self.overlay.is_some()
+    }
+
+    fn compose(&self, batch: &mut OverlayBatch, time: f32) {
         // Text overlay compositing
         if let Some(overlay) = self.overlay {
             let color = [255u8, 255, 255, 220];
@@ -699,35 +711,31 @@ impl FrameEmitters<'_> {
 
             if let Some(title) = self.title {
                 let tw = overlay.measure_width(title);
-                let tx = self.width - margin - tw;
+                let tx = self.width.saturating_sub(margin).saturating_sub(tw);
                 let ty = margin;
-                overlay.composite(pixels, self.width, self.height, title, tx, ty, color);
+                overlay.composite(batch, self.width, self.height, title, tx, ty, color);
             }
 
             if self.show_time {
-                let total_secs = stamp.time as u64;
-                let centis = ((stamp.time - total_secs as f32) * 100.0) as u64;
+                let total_secs = time as u64;
+                let centis = ((time - total_secs as f32) * 100.0) as u64;
                 let time_str = if total_secs >= 3600 {
                     format!("{:02}:{:02}:{:02}.{:02}", total_secs / 3600, (total_secs % 3600) / 60, total_secs % 60, centis)
                 } else {
                     format!("{:02}:{:02}.{:02}", total_secs / 60, total_secs % 60, centis)
                 };
                 let tw = overlay.measure_width(&time_str);
-                let tx = self.width - margin - tw;
-                let ty = self.height - margin - overlay.line_height();
-                overlay.composite(pixels, self.width, self.height, &time_str, tx, ty, color);
+                let tx = self.width.saturating_sub(margin).saturating_sub(tw);
+                let ty = self.height.saturating_sub(margin).saturating_sub(overlay.line_height());
+                overlay.composite(batch, self.width, self.height, &time_str, tx, ty, color);
             }
         }
 
         // Subtitle overlay
         #[cfg(feature = "subtitles")]
         if let Some(sub) = self.subtitle {
-            sub.render_frame(pixels, self.width, self.height, stamp.time);
+            sub.render_frame(batch, self.width, self.height, time);
         }
-
-        encoder.write_frame(pixels)?;
-        pb.set_position(stamp.index as u64 + 1);
-        Ok(())
     }
 }
 

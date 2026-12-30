@@ -1,3 +1,4 @@
+use super::overlay::OverlayBatch;
 use anyhow::{anyhow, Context, Result};
 use fontdue::{Font, FontSettings, Metrics};
 use log::warn;
@@ -5,18 +6,20 @@ use std::{
     borrow::Cow,
     cell::RefCell,
     collections::HashMap,
-    time::Duration,
-    io::{Cursor, Read},
     fs,
+    io::{Cursor, Read},
     path::{Path, PathBuf},
+    rc::Rc,
+    time::Duration,
 };
 
 const FONT_DATA: &[u8] = include_bytes!("../../assets/LiberationMono-Regular.ttf");
 
 /// A rasterized glyph: metrics plus its 8-bit coverage bitmap.
+#[derive(Clone)]
 struct RasterizedGlyph {
     metrics: Metrics,
-    bitmap: Vec<u8>,
+    bitmap: Rc<[u8]>,
 }
 
 pub struct TextOverlay {
@@ -81,11 +84,11 @@ impl TextOverlay {
         }
     }
 
-    /// Composite text onto an RGBA pixel buffer at the given position.
+    /// Queue a run of glyphs in the order in which they should be blended.
     #[allow(clippy::too_many_arguments)]
     pub fn composite(
         &self,
-        pixels: &mut [u8],
+        batch: &mut OverlayBatch,
         width: u32,
         height: u32,
         text: &str,
@@ -93,54 +96,14 @@ impl TextOverlay {
         y: u32,
         color: [u8; 4],
     ) {
-        let mut cursor_x = x as f32;
-        for ch in text.chars() {
-            let (metrics, bitmap) = self.rasterize_with_fallback(ch);
-            if metrics.width == 0 || metrics.height == 0 || bitmap.is_empty() {
-                cursor_x += metrics.advance_width;
-                continue;
-            }
-
-            let glyph_x = cursor_x.round() as i32;
-            let glyph_y = y as i32 + self.font_size as i32 - metrics.height as i32 - metrics.ymin;
-
-            for gy in 0..metrics.height {
-                for gx in 0..metrics.width {
-                    let alpha = bitmap[gy * metrics.width + gx];
-                    if alpha == 0 {
-                        continue;
-                    }
-
-                    let px = glyph_x + gx as i32;
-                    let py = glyph_y + gy as i32;
-
-                    if px < 0 || py < 0 || px >= width as i32 || py >= height as i32 {
-                        continue;
-                    }
-
-                    let idx = ((py as u32 * width + px as u32) * 4) as usize;
-                    if idx + 3 >= pixels.len() {
-                        continue;
-                    }
-
-                    let a = alpha as f32 / 255.0 * (color[3] as f32 / 255.0);
-                    let inv_a = 1.0 - a;
-                    pixels[idx] = (color[0] as f32 * a + pixels[idx] as f32 * inv_a) as u8;
-                    pixels[idx + 1] = (color[1] as f32 * a + pixels[idx + 1] as f32 * inv_a) as u8;
-                    pixels[idx + 2] = (color[2] as f32 * a + pixels[idx + 2] as f32 * inv_a) as u8;
-                    pixels[idx + 3] = 255;
-                }
-            }
-
-            cursor_x += metrics.advance_width;
-        }
+        self.composite_clipped(batch, width, height, text, x, y, color, width);
     }
 
     #[cfg(feature = "subtitles")]
     #[allow(clippy::too_many_arguments)]
     pub fn composite_outlined(
         &self,
-        pixels: &mut [u8],
+        batch: &mut OverlayBatch,
         width: u32,
         height: u32,
         text: &str,
@@ -166,7 +129,7 @@ impl TextOverlay {
                 let outline_x = offset_coordinate(x, offset_x);
                 let outline_y = offset_coordinate(y, offset_y);
                 self.composite(
-                    pixels,
+                    batch,
                     width,
                     height,
                     text,
@@ -177,18 +140,15 @@ impl TextOverlay {
             }
         }
 
-        self.composite(pixels, width, height, text, x, y, color);
+        self.composite(batch, width, height, text, x, y, color);
     }
 
-    /// Composite text onto an RGBA pixel buffer, clipping horizontally at `max_x`.
-    ///
-    /// Identical to `composite()` but pixels beyond `max_x` are not drawn.
-    /// Used for karaoke-style partial word highlighting.
-    #[cfg(feature = "subtitles")]
+    /// Limit the visible width for karaoke highlights while retaining the
+    /// full mask stride, including when a single glyph is only partly visible.
     #[allow(clippy::too_many_arguments)]
     pub fn composite_clipped(
         &self,
-        pixels: &mut [u8],
+        batch: &mut OverlayBatch,
         width: u32,
         height: u32,
         text: &str,
@@ -197,91 +157,33 @@ impl TextOverlay {
         color: [u8; 4],
         max_x: u32,
     ) {
+        if color[3] == 0 {
+            return;
+        }
+        let right = max_x.min(width);
         let mut cursor_x = x as f32;
         for ch in text.chars() {
-            let (metrics, bitmap) = self.rasterize_with_fallback(ch);
-            if metrics.width == 0 || metrics.height == 0 || bitmap.is_empty() {
-                cursor_x += metrics.advance_width;
-                continue;
-            }
-
-            let glyph_x = cursor_x.round() as i32;
-
-            // Early exit: entire glyph is past the clip boundary
-            if glyph_x >= max_x as i32 {
+            let glyph_x = cursor_x.round() as u32;
+            if glyph_x >= right {
                 break;
             }
 
-            let glyph_y = y as i32 + self.font_size as i32 - metrics.height as i32 - metrics.ymin;
-
-            for gy in 0..metrics.height {
-                for gx in 0..metrics.width {
-                    let alpha = bitmap[gy * metrics.width + gx];
-                    if alpha == 0 {
-                        continue;
-                    }
-
-                    let px = glyph_x + gx as i32;
-                    let py = glyph_y + gy as i32;
-
-                    if px < 0 || py < 0 || px >= width as i32 || py >= height as i32 {
-                        continue;
-                    }
-
-                    // Clip at max_x
-                    if px >= max_x as i32 {
-                        continue;
-                    }
-
-                    let idx = ((py as u32 * width + px as u32) * 4) as usize;
-                    if idx + 3 >= pixels.len() {
-                        continue;
-                    }
-
-                    let a = alpha as f32 / 255.0 * (color[3] as f32 / 255.0);
-                    let inv_a = 1.0 - a;
-                    pixels[idx] = (color[0] as f32 * a + pixels[idx] as f32 * inv_a) as u8;
-                    pixels[idx + 1] = (color[1] as f32 * a + pixels[idx + 1] as f32 * inv_a) as u8;
-                    pixels[idx + 2] = (color[2] as f32 * a + pixels[idx + 2] as f32 * inv_a) as u8;
-                    pixels[idx + 3] = 255;
-                }
-            }
-
+            let RasterizedGlyph { metrics, bitmap } = self.rasterize_with_fallback(ch);
             cursor_x += metrics.advance_width;
-        }
-    }
-
-    /// Fill a rectangle on the pixel buffer with the given RGBA color (alpha-blended).
-    #[cfg(feature = "subtitles")]
-    #[allow(clippy::too_many_arguments)]
-    pub fn fill_rect(
-        pixels: &mut [u8],
-        width: u32,
-        height: u32,
-        rx: u32,
-        ry: u32,
-        rw: u32,
-        rh: u32,
-        color: [u8; 4],
-    ) {
-        let a = color[3] as f32 / 255.0;
-        if a == 0.0 {
-            return;
-        }
-        let inv_a = 1.0 - a;
-        let x_end = (rx + rw).min(width);
-        let y_end = (ry + rh).min(height);
-        for py in ry..y_end {
-            for px in rx..x_end {
-                let idx = ((py * width + px) * 4) as usize;
-                if idx + 3 >= pixels.len() {
-                    continue;
-                }
-                pixels[idx] = (color[0] as f32 * a + pixels[idx] as f32 * inv_a) as u8;
-                pixels[idx + 1] = (color[1] as f32 * a + pixels[idx + 1] as f32 * inv_a) as u8;
-                pixels[idx + 2] = (color[2] as f32 * a + pixels[idx + 2] as f32 * inv_a) as u8;
-                pixels[idx + 3] = ((color[3] as f32 * a + pixels[idx + 3] as f32 * inv_a) as u8).max(pixels[idx + 3]);
+            if bitmap.is_empty() {
+                continue;
             }
+            let glyph_y = y as i32 + self.font_size as i32 - metrics.height as i32 - metrics.ymin;
+            batch.push(
+                [width, height],
+                [glyph_x as i32, glyph_y],
+                [
+                    (metrics.width as u32).min(right - glyph_x),
+                    metrics.height as u32,
+                ],
+                color,
+                Some((bitmap, metrics.width as u32)),
+            );
         }
     }
 
@@ -293,7 +195,7 @@ impl TextOverlay {
 
     /// Measure the line height based on a capital letter glyph.
     pub fn line_height(&self) -> u32 {
-        let (metrics, _) = self.rasterize_with_fallback('M');
+        let metrics = self.rasterize_with_fallback('M').metrics;
         if metrics.height == 0 {
             self.font_size as u32
         } else {
@@ -305,28 +207,25 @@ impl TextOverlay {
     pub fn measure_width(&self, text: &str) -> u32 {
         let mut width = 0.0f32;
         for ch in text.chars() {
-            let (metrics, _) = self.rasterize_with_fallback(ch);
-            width += metrics.advance_width;
+            width += self.rasterize_with_fallback(ch).metrics.advance_width;
         }
         width.ceil() as u32
     }
 
-    fn rasterize_with_fallback(&self, ch: char) -> (Metrics, Vec<u8>) {
-        // A char rasterizes identically every time at this overlay's fixed
-        // size, and the render loop re-rasterizes the same strings up to a
-        // dozen times per frame (measure + composite + 8 outline stamps), so
-        // memoize and clone from cache (fontdue metrics + bitmap are small).
-        if let Some(cached) = self.glyph_cache.borrow().get(&ch) {
-            return (cached.metrics, cached.bitmap.clone());
-        }
-
-        let raster = self.rasterize_uncached(ch);
-        let cloned = RasterizedGlyph {
-            metrics: raster.0,
-            bitmap: raster.1.clone(),
-        };
-        self.glyph_cache.borrow_mut().insert(ch, cloned);
-        raster
+    fn rasterize_with_fallback(&self, ch: char) -> RasterizedGlyph {
+        // Outlines, highlights, measurement and subsequent frames all share
+        // the same immutable coverage bytes for this font and size.
+        self.glyph_cache
+            .borrow_mut()
+            .entry(ch)
+            .or_insert_with(|| {
+                let (metrics, bitmap) = self.rasterize_uncached(ch);
+                RasterizedGlyph {
+                    metrics,
+                    bitmap: bitmap.into(),
+                }
+            })
+            .clone()
     }
 
     fn rasterize_uncached(&self, ch: char) -> (Metrics, Vec<u8>) {

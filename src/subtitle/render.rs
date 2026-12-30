@@ -1,5 +1,5 @@
 use super::cue::{character_count, SubtitleCue};
-use crate::render::text::TextOverlay;
+use crate::render::{overlay::OverlayBatch, text::TextOverlay};
 use anyhow::{Context, Result};
 use std::{cell::RefCell, collections::HashMap};
 
@@ -127,13 +127,13 @@ struct CachedCueLayout {
 }
 
 impl SubtitleRenderer {
-    /// Render the active subtitle cue onto the pixel buffer at the given time.
+    /// Queue the active subtitle cue at the given time.
     ///
     /// Uses karaoke-style rendering when per-word timing exists and the style
     /// enables it; otherwise plain rendering.
     pub fn render_frame(
         &self,
-        pixels: &mut [u8],
+        batch: &mut OverlayBatch,
         width: u32,
         height: u32,
         time: f32,
@@ -147,9 +147,9 @@ impl SubtitleRenderer {
         let layout = self.layout_for(cue_idx);
 
         if karaoke {
-            self.render_karaoke(pixels, width, height, &layout, time);
+            self.render_karaoke(batch, width, height, &layout, time);
         } else {
-            self.render_plain(pixels, width, height, &layout);
+            self.render_plain(batch, width, height, &layout);
         }
     }
 
@@ -237,7 +237,7 @@ impl SubtitleRenderer {
     /// Karaoke-style rendering: dim base layer + bright overlay for spoken words.
     fn render_karaoke(
         &self,
-        pixels: &mut [u8],
+        batch: &mut OverlayBatch,
         width: u32,
         height: u32,
         layout: &CachedCueLayout,
@@ -253,15 +253,12 @@ impl SubtitleRenderer {
         let bg_y = height.saturating_sub(margin_bottom + layout.bg_h);
         let bg_x = if layout.bg_w < width { (width - layout.bg_w) / 2 } else { 0 };
 
-        TextOverlay::fill_rect(
-            pixels,
-            width,
-            height,
-            bg_x,
-            bg_y,
-            layout.bg_w,
-            layout.bg_h,
+        batch.push(
+            [width, height],
+            [bg_x as i32, bg_y as i32],
+            [layout.bg_w, layout.bg_h],
             self.style.background_color,
+            None,
         );
         let text_y = bg_y + pad_top;
 
@@ -271,7 +268,7 @@ impl SubtitleRenderer {
 
             // Pass 1: Draw entire line in dim color
             self.overlay.composite_outlined(
-                pixels,
+                batch,
                 width,
                 height,
                 &line.text,
@@ -284,7 +281,7 @@ impl SubtitleRenderer {
 
             // Pass 2: Overdraw spoken portion in bright color
             self.render_karaoke_highlight(
-                pixels,
+                batch,
                 width,
                 height,
                 line,
@@ -302,7 +299,7 @@ impl SubtitleRenderer {
     #[allow(clippy::too_many_arguments)]
     fn render_karaoke_highlight(
         &self,
-        pixels: &mut [u8],
+        batch: &mut OverlayBatch,
         width: u32,
         height: u32,
         line: &CachedLine,
@@ -322,12 +319,12 @@ impl SubtitleRenderer {
 
             if time >= word.end_time {
                 // Word fully spoken — render entirely in bright
-                self.overlay.composite(pixels, width, height, &word.text, word_x, y, bright_color);
+                self.overlay.composite(batch, width, height, &word.text, word_x, y, bright_color);
 
                 // Also highlight the trailing space if not the last word
                 if wi + 1 < line.words.len() {
                     let space_x = word_x + word_width;
-                    self.overlay.composite(pixels, width, height, " ", space_x, y, bright_color);
+                    self.overlay.composite(batch, width, height, " ", space_x, y, bright_color);
                 }
             } else {
                 // Word is currently being spoken — partial highlight
@@ -340,7 +337,7 @@ impl SubtitleRenderer {
 
                 let clip_x = word_x + (word_width as f32 * progress).round() as u32;
                 self.overlay.composite_clipped(
-                    pixels, width, height,
+                    batch, width, height,
                     &word.text, word_x, y,
                     bright_color, clip_x,
                 );
@@ -387,7 +384,7 @@ impl SubtitleRenderer {
     /// Plain subtitle rendering (no karaoke), used as fallback when words are empty.
     fn render_plain(
         &self,
-        pixels: &mut [u8],
+        batch: &mut OverlayBatch,
         width: u32,
         height: u32,
         layout: &CachedCueLayout,
@@ -400,15 +397,12 @@ impl SubtitleRenderer {
         let bg_y = height.saturating_sub(margin_bottom + layout.bg_h);
         let bg_x = if layout.bg_w < width { (width - layout.bg_w) / 2 } else { 0 };
 
-        TextOverlay::fill_rect(
-            pixels,
-            width,
-            height,
-            bg_x,
-            bg_y,
-            layout.bg_w,
-            layout.bg_h,
+        batch.push(
+            [width, height],
+            [bg_x as i32, bg_y as i32],
+            [layout.bg_w, layout.bg_h],
             self.style.background_color,
+            None,
         );
         let text_y = bg_y + pad_top;
 
@@ -416,7 +410,7 @@ impl SubtitleRenderer {
             let x = if line.width < width { (width - line.width) / 2 } else { 0 };
             let y = text_y + i as u32 * (font_size + line_spacing);
             self.overlay.composite_outlined(
-                pixels,
+                batch,
                 width,
                 height,
                 &line.text,
