@@ -28,7 +28,7 @@ thiserror = "2"
 rayon = "1"
 fontdue = "0.9"
 fontdb = "0.23"
-unicode-segmentation = "1"
+unicode-segmentation = { version = "1", optional = true }
 zip = "8"
 dirs = "6.0.0"
 rubato = { version = "4", optional = true }
@@ -44,7 +44,7 @@ whisper-rs = { version = "0.16", optional = true }
 
 [features]
 default = []
-subtitles = ["dep:whisper-rs", "rubato", "hf-hub"]
+subtitles = ["dep:whisper-rs", "rubato", "hf-hub", "dep:unicode-segmentation"]
 
 [build-dependencies]
 cc = "1"

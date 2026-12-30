@@ -54,7 +54,7 @@ pub struct Encoder(Backend);
 enum Backend {
     Ffmpeg(Box<Portable>),
     #[cfg(target_os = "macos")]
-    Apple(apple::AppleEncoder),
+    Apple(Box<apple::AppleEncoder>),
 }
 
 impl Encoder {
@@ -71,12 +71,8 @@ impl Encoder {
                 cli.codec
             );
             let bitrate = cli.native_bitrate()?;
-            return Ok(Self(Backend::Apple(apple::AppleEncoder::new(
-                &gpu.device,
-                cli,
-                input,
-                bitrate,
-            )?)));
+            let encoder = apple::AppleEncoder::new(&gpu.device, cli, input, bitrate)?;
+            return Ok(Self(Backend::Apple(Box::new(encoder))));
         }
 
         let scene = chain

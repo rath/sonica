@@ -191,14 +191,12 @@ fn decode_with_ffmpeg(path: &Path) -> Result<AudioData> {
 }
 
 fn parse_f32le(bytes: &[u8]) -> Result<Vec<f32>> {
-    let chunks = bytes.chunks_exact(std::mem::size_of::<f32>());
-    if !chunks.remainder().is_empty() {
+    let (chunks, tail) = bytes.as_chunks::<4>();
+    if !tail.is_empty() {
         anyhow::bail!("FFmpeg returned a truncated f32le audio stream");
     }
 
-    Ok(chunks
-        .map(|chunk| f32::from_le_bytes(chunk.try_into().expect("f32 chunk has four bytes")))
-        .collect())
+    Ok(chunks.iter().copied().map(f32::from_le_bytes).collect())
 }
 
 #[cfg(test)]
