@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use cli::Cli;
 use render::gpu::GpuContext;
 use render::pipeline::{ComputePipelineWrapper, FrameUniforms, RenderPipeline};
-use render::frame::{FrameRenderer, FrameStamp, TEXTURE_FORMAT};
+use render::frame::{self, FrameStamp, ReadbackRing, TEXTURE_FORMAT};
 use render::postprocess::PostProcessChain;
 use render::text::{load_font_from_url, TextOverlay};
 use encode::ffmpeg::FfmpegEncoder;
@@ -354,6 +354,7 @@ fn main() -> Result<()> {
     let (global, frames) = audio::analysis::analyze(&audio_data, cli.fps, cli.smoothing)?;
 
     let total_frames = frames.len();
+    anyhow::ensure!(total_frames > 0, "Audio produced no video frames");
     log::info!("Total frames: {}, Duration: {:.1}s", total_frames, global.duration);
 
     // 3. Resolve template names
@@ -386,7 +387,7 @@ fn main() -> Result<()> {
     // 4. Initialize GPU
     log::info!("Initializing GPU...");
     let gpu = GpuContext::new(cli.backend.as_deref())?;
-    let mut frame_renderer = FrameRenderer::new(&gpu, cli.width, cli.height);
+    let target = frame::target(&gpu.device, cli.width, cli.height);
 
     // 5. Create shared GPU buffers
     let uniform_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -425,11 +426,11 @@ fn main() -> Result<()> {
         .collect();
 
     // 7. Build per-template pipelines and bind groups, assign frame ranges
-    let num_templates = template_names.len();
+    let num_templates = template_names.len().min(total_frames);
     let frames_per_template = total_frames / num_templates;
     let mut slots: Vec<TemplateSlot> = Vec::with_capacity(num_templates);
 
-    for (i, name) in template_names.iter().enumerate() {
+    for (i, name) in template_names.iter().take(num_templates).enumerate() {
         let tmpl = loader::load_template(name)?;
         let shader_src =
             loader::inject_params(&tmpl.fragment_shader, &tmpl.manifest, &param_overrides)?;
@@ -484,8 +485,8 @@ fn main() -> Result<()> {
     }
 
     // 7b. Post-processing chain
-    let pp_chain = PostProcessChain::new(&gpu.device, cli.width, cli.height, &effects)?;
-    if pp_chain.has_effects() {
+    let pp_chain = PostProcessChain::new(&gpu.device, &target, &effects)?;
+    if !effects.is_empty() {
         log::info!("Post-processing effects: {:?}", effects);
     }
 
@@ -611,7 +612,8 @@ fn main() -> Result<()> {
         height: cli.height,
     };
 
-    let mut pixels: Vec<u8> = Vec::new();
+    let mut ring = ReadbackRing::new(&gpu.device, pp_chain.output())?;
+    let mut pixels = Vec::new();
 
     for (frame_idx, frame) in frames.iter().enumerate() {
         // Advance to the correct template slot
@@ -625,8 +627,8 @@ fn main() -> Result<()> {
 
         // Drain the ring to a free slot; collect_oldest returns frames in
         // submission order, so stamp.index matches frame_idx.
-        while !frame_renderer.has_free_slot() {
-            let stamp = frame_renderer.collect_oldest(&gpu, &mut pixels)?;
+        while !ring.has_free_slot() {
+            let stamp = ring.collect_oldest(&gpu, &mut pixels)?;
             let stamp = stamp.ok_or_else(|| anyhow::anyhow!(
                 "Readback ring inconsistent: pending frame disappeared"
             ))?;
@@ -645,27 +647,23 @@ fn main() -> Result<()> {
             // Requires output buffer binding and workgroup size configuration
         }
 
-        // Render the template (and post-processing) and queue its pixels for
-        // asynchronous readback; the next frames render while the copy drains.
-        frame_renderer.render(&gpu, &slot.pipeline.pipeline, &slot.bind_group)?;
+        let mut commands = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("frame"),
+        });
+        frame::draw_fullscreen(
+            &mut commands, "template", &target, &slot.pipeline.pipeline, &slot.bind_group,
+        );
+        pp_chain.run(&mut commands, &gpu.queue, frame.time);
         let stamp = FrameStamp {
             index: frame_idx as u32,
             time: frame.time,
         };
-        let pp_final = pp_chain.run(
-            &gpu.device,
-            &gpu.queue,
-            &frame_renderer.render_texture,
-            frame.time,
-        );
-        match pp_final {
-            Some(texture) => frame_renderer.queue_readback(&gpu, &texture, stamp)?,
-            None => frame_renderer.queue_render_target_readback(&gpu, stamp)?,
-        }
+        ring.queue_readback(&mut commands, pp_chain.output(), stamp)?;
+        gpu.queue.submit([commands.finish()]);
     }
 
     // Drain any frames still queued when the audio ran out
-    while let Some(stamp) = frame_renderer.collect_oldest(&gpu, &mut pixels)? {
+    while let Some(stamp) = ring.collect_oldest(&gpu, &mut pixels)? {
         emitters.emit(stamp, &mut pixels, &mut encoder, &pb)?;
     }
 

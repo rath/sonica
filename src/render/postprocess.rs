@@ -2,7 +2,7 @@ use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use wgpu;
 
-use super::frame::TEXTURE_FORMAT;
+use super::frame::{self, TEXTURE_FORMAT};
 
 /// Every post-processing effect, in the order the `all` preset applies them.
 /// This is the single source of truth for `--help`, `--list-effects`, and
@@ -105,169 +105,66 @@ pub struct PostProcessUniforms {
     pub intensity: f32,
 }
 
-pub struct PostProcessPass {
+struct PostProcessPass {
     pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
-    #[allow(dead_code)]
     strength: f32,
-    /// Both ping-pong source variants prebuilt: index 0 reads the ping
-    /// texture, index 1 reads pong. Layouts/views never change for a fixed
-    /// chain, so per-frame `create_bind_group` overhead disappears.
-    bind_groups: [wgpu::BindGroup; 2],
-    #[allow(dead_code)]
+    bind_group: wgpu::BindGroup,
+    destination: wgpu::TextureView,
     name: String,
 }
 
 pub struct PostProcessChain {
     passes: Vec<PostProcessPass>,
-    ping_texture: wgpu::Texture,
-    pong_texture: wgpu::Texture,
-    ping_view: wgpu::TextureView,
-    pong_view: wgpu::TextureView,
-    width: u32,
-    height: u32,
+    output: wgpu::TextureView,
 }
 
 impl PostProcessChain {
     pub fn new(
         device: &wgpu::Device,
-        width: u32,
-        height: u32,
+        input: &wgpu::TextureView,
         effects: &[String],
     ) -> Result<Self> {
-        let make_texture = |label: &str| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: TEXTURE_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            })
-        };
-
-        let ping_texture = make_texture("pp_ping");
-        let pong_texture = make_texture("pp_pong");
-        let ping_view = ping_texture.create_view(&Default::default());
-        let pong_view = pong_texture.create_view(&Default::default());
-
+        // The template target doubles as the first ping-pong texture. Only
+        // effect chains need a second one, and each pass has a fixed source.
+        let mut output = input.clone();
         let mut passes = Vec::new();
-
-        // Expand presets and parse `name:strength` specs; errors explain
-        // which spec string was bad.
         let expanded = expand_effects(effects)?;
-
-        for effect in &expanded {
-            if let Some(shader_src) = get_effect_shader(&effect.name) {
-                let pass = PostProcessPass::new(
+        if !expanded.is_empty() {
+            let mut destination = frame::target(device, input.texture().width(), input.texture().height());
+            for effect in expanded {
+                let shader = get_effect_shader(&effect.name)
+                    .ok_or_else(|| anyhow::anyhow!("Unknown effect: {}", effect.name))?;
+                passes.push(PostProcessPass::new(
                     device,
-                    &shader_src,
+                    &shader,
                     &effect.name,
                     effect.strength,
-                    &ping_view,
-                    &pong_view,
-                )?;
-                passes.push(pass);
-            } else {
-                log::warn!("Unknown effect: {}", effect.name);
+                    &output,
+                    &destination,
+                )?);
+                std::mem::swap(&mut output, &mut destination);
             }
         }
-
-        Ok(Self {
-            passes,
-            ping_texture,
-            pong_texture,
-            ping_view,
-            pong_view,
-            width,
-            height,
-        })
+        Ok(Self { passes, output })
     }
 
-    pub fn has_effects(&self) -> bool {
-        !self.passes.is_empty()
+    pub fn output(&self) -> &wgpu::Texture {
+        self.output.texture()
     }
 
-    /// Run the post-processing chain.
-    /// Input texture is copied to ping, then ping-pong through passes.
-    ///
-    /// Returns `Some` with the final result texture when passes ran, `None`
-    /// when the chain is empty (the input texture is already the output).
-    /// The returned handle is owned, so it does not borrow the chain or the
-    /// input — callers may then take `&mut` on the frame renderer.
-    pub fn run(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        input_texture: &wgpu::Texture,
-        time: f32,
-    ) -> Option<wgpu::Texture> {
-        if self.passes.is_empty() {
-            return None;
-        }
-
-        // One submission for the whole chain: the copy plus every effect
-        // pass. The GPU then has the full frame's work available at once
-        // instead of being re-primed n+1 times.
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("pp_chain_encoder"),
-        });
-        encoder.copy_texture_to_texture(
-            input_texture.as_image_copy(),
-            self.ping_texture.as_image_copy(),
-            wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
-        );
-
-        let textures = [&self.ping_texture, &self.pong_texture];
-        let views = [&self.ping_view, &self.pong_view];
-
-        for (i, pass) in self.passes.iter().enumerate() {
-            let src_idx = i % 2;
-            let dst_idx = (i + 1) % 2;
-
+    pub fn run(&self, encoder: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, time: f32) {
+        for pass in &self.passes {
             let uniforms = PostProcessUniforms {
-                resolution: [self.width as f32, self.height as f32],
+                resolution: [self.output().width() as f32, self.output().height() as f32],
                 time,
                 intensity: pass.strength,
             };
-            // write_buffer is stamped in submission order, so the uniform
-            // values shadow everything queued above before this submit runs.
             queue.write_buffer(&pass.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-
-            {
-                let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("pp_pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: views[dst_idx],
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-
-                render_pass.set_pipeline(&pass.pipeline);
-                render_pass.set_bind_group(0, &pass.bind_groups[src_idx], &[]);
-                render_pass.draw(0..3, 0..1);
-            }
+            frame::draw_fullscreen(
+                encoder, &pass.name, &pass.destination, &pass.pipeline, &pass.bind_group,
+            );
         }
-
-        queue.submit(std::iter::once(encoder.finish()));
-
-        // Return the texture that has the final result
-        let final_idx = self.passes.len() % 2;
-        Some(textures[final_idx].clone())
     }
 }
 
@@ -277,18 +174,17 @@ impl PostProcessPass {
         shader_source: &str,
         name: &str,
         strength: f32,
-        ping_view: &wgpu::TextureView,
-        pong_view: &wgpu::TextureView,
+        source: &wgpu::TextureView,
+        destination: &wgpu::TextureView,
     ) -> Result<Self> {
         super::pipeline::with_error_scope(
             device,
             || format!("Effect shader '{name}' failed to compile"),
             || -> Self {
-                let shader_source_owned = shader_source.to_string();
-                        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some(name),
-                            source: wgpu::ShaderSource::Wgsl(shader_source_owned.into()),
-                        });
+                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(name),
+                    source: wgpu::ShaderSource::Wgsl(shader_source.into()),
+                });
 
                 let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
                     label: Some("pp_sampler"),
@@ -371,33 +267,31 @@ impl PostProcessPass {
                     mapped_at_creation: false,
                 });
 
-                let make_bind_group = |src_view: &wgpu::TextureView| {
-                    device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("pp_bind_group"),
-                        layout: &bind_group_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: uniform_buffer.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(src_view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::Sampler(&sampler),
-                            },
-                        ],
-                    })
-                };
-                let bind_groups = [make_bind_group(ping_view), make_bind_group(pong_view)];
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("pp_bind_group"),
+                    layout: &bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniform_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(source),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&sampler),
+                        },
+                    ],
+                });
 
                 Self {
                     pipeline,
                     uniform_buffer,
                     strength,
-                    bind_groups,
+                    bind_group,
+                    destination: destination.clone(),
                     name: name.to_string(),
                 }
             },
