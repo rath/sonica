@@ -2,7 +2,7 @@
 
 ## Overview
 
-Sonica is a GPU-accelerated audio visualizer that generates MP4 videos from audio files. It uses Rust + wgpu (Metal backend on macOS) for headless GPU rendering and pipes raw RGBA frames to ffmpeg for encoding. README demo videos are hosted via GitHub Issue #1.
+Sonica is a GPU-accelerated audio visualizer that generates MP4 videos from audio files. It uses Rust + wgpu (Metal backend on macOS) for headless GPU rendering with FFmpeg or direct AVFoundation video encoding. README demo videos are hosted via GitHub Issue #1.
 
 ## Architecture
 
@@ -14,9 +14,9 @@ Audio File → symphonia decode → 3-pass analysis → Vec<SmoothedFrame>
                                                         ↓
                               post-process chain (ping-pong textures)
                                                         ↓
-                              CPU readback → text overlay (title/time) → subtitle overlay
+                              GPU overlays (title, time, subtitles)
                                                         ↓
-                              ffmpeg stdin pipe → MP4 output
+                              FFmpeg readback or Metal → AVAssetWriter → MP4
 ```
 
 ### Data Flow Per Frame
@@ -24,12 +24,10 @@ Audio File → symphonia decode → 3-pass analysis → Vec<SmoothedFrame>
 1. `SmoothedFrame` → `FrameUniforms` uniform buffer + FFT/waveform storage buffers
 2. Template WGSL shader renders to texture via fullscreen triangle (3 vertices, no vertex buffer)
 3. Optional post-processing passes (ping-pong between two textures)
-4. `copy_texture_to_buffer` into a 2-deep readback buffer ring (the next
-   frames render while the copy drains; pixels are collected by short
-   non-blocking polls and stripped into one reused Vec)
-5. On collection, the frame's CPU overlays (title/time/subtitle) are applied
-   using the `FrameStamp` carried through the ring, then raw RGBA bytes go to
-   ffmpeg's stdin pipe
+4. Draw ordered glyphs and subtitle rectangles on the unorm view of the last target.
+5. Submit the template, effects, overlays and optional readback in one command buffer.
+6. FFmpeg consumes completed mappings in FIFO order. Direct macOS encoding uses
+   IOSurface-backed Metal textures, then combines compressed video and AAC.
 
 ## Key Source Files
 
@@ -43,7 +41,7 @@ Audio File → symphonia decode → 3-pass analysis → Vec<SmoothedFrame>
 | `src/audio/features.rs` | `FrameFeatures`, `SmoothedFrame`, `GlobalAnalysis` structs |
 | `src/render/gpu.rs` | `GpuContext`: headless wgpu init (Metal/Vulkan/DX12), `--backend` override |
 | `src/render/pipeline.rs` | `FrameUniforms` (repr(C) Pod), `RenderPipeline` builder |
-| `src/render/frame.rs` | `FrameRenderer`: render target texture + output buffer + readback |
+| `src/render/frame.rs` | Fullscreen passes, GPU completion polling and staging buffer recycling |
 | `src/render/postprocess.rs` | `PostProcessChain`: ping-pong effect chain, 6 built-in effects |
 | `src/templates/loader.rs` | Template loading: filesystem first, embedded fallback |
 | `src/templates/embedded.rs` | Compile-time embedded templates and shaders via `include_str!` |
@@ -53,7 +51,11 @@ Audio File → symphonia decode → 3-pass analysis → Vec<SmoothedFrame>
 | `src/subtitle/cue.rs` | Word→phrase grouping by timing/punctuation/char limit |
 | `src/subtitle/model.rs` | Whisper model resolution and HuggingFace auto-download |
 | `src/subtitle/render.rs` | Subtitle rendering: cue lookup, text wrapping, background box |
-| `src/encode/ffmpeg.rs` | `FfmpegEncoder`: subprocess with piped stdin |
+| `src/render/overlay.rs` | Instanced text and rectangle pass with a bounded mask atlas |
+| `src/encode/mod.rs` | Select the encoder and submit one command buffer per frame |
+| `src/encode/ffmpeg.rs` | Bounded stdin writer, concurrent AAC, mux and atomic publication |
+| `src/encode/apple.rs` | Import Metal targets and retain frame tokens until GPU completion |
+| `src/encode/avwriter.m` | CoreVideo pool, AVAssetWriter and explicit frame timestamps |
 
 ## Template System
 
@@ -162,17 +164,19 @@ Requires `ffmpeg` in PATH.
 
 ## Performance Notes
 
-On Apple M2 Max (10s clip, static measurement conditions of the CLI defaults):
-- 1080p30, no effects: ~5x realtime
-- 1080p30, CRT effects: ~2.9x realtime
-- 720p30, no effects: ~8.8x realtime
-- Audio analysis of 100s file: ~70ms
+Keep GPU work pipelined. Avoid per-frame blocking device waits. Use short
+non-blocking polls and consume completions in submission order. Two copies
+can be pending in the FFmpeg path. Aligned frames transfer a third staging
+buffer to the writer, and padded frames use two reusable packed vectors.
+The Metal path queues up to three frames. Hold the CoreVideo references
+through GPU completion even on early errors.
 
-The old per-frame blocking readback (map poll + `poll(Wait)` per frame) was
-the bottleneck; `FrameRenderer` now pipelines through a 2-deep buffer ring
-with non-blocking collection, reusing one pixel buffer. Do not reintroduce a
-per-frame blocking readback path — keep frames queueing render work while
-copies drain.
+Run the full pipeline tests with a GPU, FFmpeg and ffprobe available.
+
+```bash
+cargo test --release --locked -- --include-ignored
+cargo test --release --locked --features subtitles -- --include-ignored
+```
 
 ## Not Yet Implemented
 

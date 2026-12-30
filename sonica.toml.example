@@ -2,6 +2,12 @@
 # Copy this file to sonica.toml and customize as needed.
 # CLI flags always take priority over config values.
 
+# Post-processing effects (default: template-specific)
+# Available: "bloom", "chromatic_aberration", "vignette", "film_grain", "crt_scanlines", "color_grading"
+# Presets: "crt" = scanlines + chromatic_aberration + vignette + film_grain + color_grading
+# Set to ["none"] to disable all effects.
+effects = ["bloom", "vignette"]
+
 [output]
 # Video resolution (default: 1920x1080)
 width = 1920
@@ -11,11 +17,12 @@ height = 1080
 fps = 30
 
 # H.264 CRF quality: 0-51, lower = better quality (default: 18)
-# Ignored when bitrate is set via --bitrate CLI flag.
+# Ignored when --bitrate is set or a direct AVFoundation codec is selected.
 crf = 18
 
-# FFmpeg video codec (default: "libx264")
-# Examples: "libx264", "h264_videotoolbox" (macOS HW encoding)
+# FFmpeg codec (default "libx264") or a direct macOS Metal codec.
+# Use "h264_avfoundation" or "hevc_avfoundation" for direct MP4 encoding.
+# "h264_videotoolbox" selects the FFmpeg path on macOS.
 codec = "libx264"
 
 # Font file path for title/time overlay (TTF/OTF)
@@ -31,12 +38,6 @@ codec = "libx264"
 # Smoothing factor for audio analysis, 0.0-1.0 (default: 0.85)
 # Higher = smoother animation, lower = more reactive
 smoothing = 0.85
-
-# Post-processing effects (default: template-specific)
-# Available: "bloom", "chromatic_aberration", "vignette", "film_grain", "crt_scanlines", "color_grading"
-# Presets: "crt" = scanlines + chromatic_aberration + vignette + film_grain + color_grading
-# Set to ["none"] to disable all effects.
-effects = ["bloom", "vignette"]
 
 # Speech-to-text subtitle overlay (requires --features subtitles build)
 # Enable subtitles at runtime with the --subtitles CLI flag.

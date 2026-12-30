@@ -6,9 +6,9 @@ Takes an audio file, runs FFT analysis, renders visualizations with GPU shaders,
 
 ## Requirements
 
-- Rust 1.70+
+- Current stable Rust
 - ffmpeg (must be in PATH)
-- macOS (Metal) — tested
+- macOS with Metal and Xcode Command Line Tools — tested
 - Linux (Vulkan) / Windows (DX12) — should work but untested
 
 ## Install
@@ -61,8 +61,12 @@ sonica audio.wav -t particle_burst --width 1080 --height 1080
 # 4K 60fps high quality
 sonica track.flac -t kaleidoscope --width 3840 --height 2160 --fps 60 --crf 12
 
-# Hardware encoding on macOS
-sonica audio.wav --codec h264_videotoolbox --pix-fmt nv12
+# macOS with Metal, direct H.264 or HEVC
+sonica audio.wav --codec h264_avfoundation --bitrate 8M -o h264.mp4
+sonica audio.wav --codec hevc_avfoundation --bitrate 5M -o hevc.mp4
+
+# FFmpeg with VideoToolbox on macOS
+sonica audio.wav --codec h264_videotoolbox --pix-fmt nv12 --bitrate 8M
 
 # Korean title with Google Noto Sans KR
 sonica audio.wav --title "안녕하세요, SONICA" --font-url "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/SubsetOTF/KR/NotoSansKR-Regular.otf"
@@ -103,6 +107,24 @@ sonica audio.wav -o output.mp4 --subtitle-file corrected.srt
 # List available templates
 sonica --list-templates
 ```
+
+## Choosing an encoder
+
+The default `libx264` path accepts `--crf` and uses FFmpeg for both audio and
+video. Other FFmpeg codec names, including `h264_videotoolbox`, keep using
+this path. Sonica overlaps GPU rendering with a bounded FFmpeg writer.
+
+On macOS, `h264_avfoundation` and `hevc_avfoundation` draw directly into the
+encoder's shared Metal surfaces. This avoids CPU readback of every video
+frame. AVFoundation requests hardware acceleration where available. Use
+`--backend auto` or `metal`, even dimensions, MP4 output and the default
+`yuv420p`. Set `--bitrate` or let the system select it. These codecs ignore
+the config file's CRF and reject an explicit `--crf`.
+
+FFmpeg is still required. For direct Metal output it encodes the source audio
+as AAC concurrently, then combines the two compressed tracks without
+re-encoding. Allow space for the temporary compressed tracks and final MP4.
+Both paths replace the destination only after successful completion.
 
 ## Templates
 
@@ -205,7 +227,7 @@ Options:
       --width <PX>           Video width [default: 1920]
       --height <PX>          Video height [default: 1080]
       --fps <N>              Frames per second [default: 30]
-      --crf <N>              H.264 quality, 0-51, lower=better [default: 18]
+      --crf <N>              FFmpeg quality, 0-51, lower=better [default: 18]
       --effects <LIST>       Post-processing effects, comma-separated (use "none" to disable)
       --smoothing <F>        Audio smoothing factor, 0.0-1.0 [default: 0.85]
       --title <TEXT>         Title text overlay (top right)
@@ -215,7 +237,7 @@ Options:
       --show-time            Show elapsed time overlay, MM:SS.CC (bottom right)
       --param <KEY=VALUE>    Template parameter overrides, comma-separated
       --config <PATH>        Config file path [default: ./sonica.toml]
-      --codec <NAME>         FFmpeg video codec [default: libx264]
+      --codec <NAME>         FFmpeg or macOS AVFoundation codec [default: libx264]
       --pix-fmt <FMT>        FFmpeg pixel format [default: yuv420p]
       --list-templates       List available templates and exit
       --subtitles            Enable speech-to-text subtitles (requires --features subtitles)
@@ -271,20 +293,19 @@ Sonica loads config from the first file found in this order:
 CLI flags always take priority over config values. See `sonica.toml.example` for a full annotated example.
 
 ```toml
+effects = ["bloom", "vignette"]
+
 [output]
 width = 1280
 height = 720
 fps = 60
 crf = 15
 codec = "libx264"
-pix_fmt = "yuv420p"
 font = "/path/to/NotoSansKR-Regular.otf"
 font_url = "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/SubsetOTF/KR/NotoSansKR-Regular.otf"
 
 [audio]
 smoothing = 0.9
-
-effects = ["bloom", "vignette"]
 
 [subtitle]
 whisper_model = "base"
@@ -309,17 +330,26 @@ WAV, MP3, FLAC, OGG/Vorbis, and AAC are decoded directly via [symphonia](https:/
    - Bidirectional smoothing and normalization
 4. **Render** each frame on GPU via wgpu (Metal/Vulkan) with WGSL shaders
 5. **Post-process** through a chain of effect shaders
-6. **Overlay** title, time, and subtitles on CPU
-7. **Encode** by piping raw RGBA frames to ffmpeg
+6. **Overlay** title, time and subtitles in one GPU pass using cached glyph masks.
+7. **Encode** through pipelined FFmpeg readback or direct Metal surfaces.
+   Both paths preserve the final frame when the audio ends between frame boundaries.
 
 ## Performance
 
-On Apple M2 Max, 100 seconds of audio:
+Apple M2 Max, release build, 8 seconds of 48 kHz test tone, 30 fps,
+`frequency_bars` with `--title Sonica --show-time`. Each entry is the median
+of three runs including startup and muxing. CPU seconds sum user and system
+time across Sonica and its child processes.
 
-| Resolution | Effects | Time | Speed |
-|-----------|---------|------|-------|
-| 1280x720 | none | ~8s | 12x realtime |
-| 1920x1080 | CRT (5 passes) | ~43s | 2.3x realtime |
+| Resolution | Effects | H.264 encoder | Target bitrate | Elapsed | CPU seconds |
+|---|---|---|---|---:|---:|
+| 1920×1080 | none | FFmpeg VideoToolbox | 8 Mbps | 0.99 s | 1.81 |
+| 1920×1080 | none | AVFoundation | 8 Mbps | 1.09 s | 0.74 |
+| 3840×2160 | CRT | FFmpeg VideoToolbox | 24 Mbps | 3.03 s | 6.07 |
+| 3840×2160 | CRT | AVFoundation | 24 Mbps | 3.10 s | 1.10 |
+
+The direct path used less CPU in these runs. FFmpeg VideoToolbox finished
+slightly sooner. Results vary with the GPU, encoder, template and input.
 
 ## License
 
