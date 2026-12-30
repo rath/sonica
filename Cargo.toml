@@ -23,6 +23,7 @@ env_logger = "0.11"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "blocking"] }
 indicatif = "0.18"
 anyhow = "1"
+tempfile = "3"
 thiserror = "2"
 rayon = "1"
 fontdue = "0.9"

@@ -673,7 +673,7 @@ fn main() -> Result<()> {
 
     // 10. Finish encoding
     log::info!("Finishing encoding...");
-    encoder.finish()?;
+    encoder.finish(total_frames)?;
 
     log::info!("Done! Output: {}", cli.output.display());
     Ok(())
@@ -692,7 +692,7 @@ struct FrameEmitters<'a> {
 }
 
 impl FrameEmitters<'_> {
-    fn emit(&self, stamp: FrameStamp, pixels: &mut [u8], encoder: &mut FfmpegEncoder, pb: &indicatif::ProgressBar) -> Result<()> {
+    fn emit(&self, stamp: FrameStamp, pixels: &mut Vec<u8>, encoder: &mut FfmpegEncoder, pb: &indicatif::ProgressBar) -> Result<()> {
         // Text overlay compositing
         if let Some(overlay) = self.overlay {
             let color = [255u8, 255, 255, 220];
