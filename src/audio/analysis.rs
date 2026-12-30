@@ -8,11 +8,20 @@ use super::features::{FrameFeatures, GlobalAnalysis, SmoothedFrame};
 const FFT_SIZE: usize = 2048;
 const HOP_SIZE: usize = 1024;
 
+/// Count every frame whose start timestamp is inside the audio. Rounding
+/// seconds as f32 before taking ceil can add a frame at an exact boundary.
+fn frame_count(samples: usize, sample_rate: u32, fps: u32) -> Result<usize> {
+    anyhow::ensure!(sample_rate > 0 && fps > 0, "Invalid audio or video rate");
+    let frames = (samples as u128 * u128::from(fps)).div_ceil(u128::from(sample_rate));
+    anyhow::ensure!(frames <= u128::from(u32::MAX), "Frame count exceeds shader index range");
+    Ok(frames as usize)
+}
+
 pub fn analyze(audio: &AudioData, fps: u32, smoothing: f32) -> Result<(GlobalAnalysis, Vec<SmoothedFrame>)> {
     let samples = &audio.samples;
     let sr = audio.sample_rate;
+    let total_frames = frame_count(samples.len(), sr, fps)?;
     let duration = samples.len() as f32 / sr as f32;
-    let total_frames = (duration * fps as f32).ceil() as usize;
 
     log::info!("Pass 1: Global analysis...");
     let global = pass1_global(samples, sr, duration);
@@ -28,7 +37,7 @@ pub fn analyze(audio: &AudioData, fps: u32, smoothing: f32) -> Result<(GlobalAna
 
 fn pass1_global(samples: &[f32], sample_rate: u32, duration: f32) -> GlobalAnalysis {
     // RMS in windows
-    let window_size = sample_rate as usize / 10; // 100ms windows
+    let window_size = (sample_rate as usize / 10).max(1); // 100ms windows
     let mut peak_rms = 0.0f32;
     for chunk in samples.chunks(window_size) {
         let rms = (chunk.iter().map(|s| s * s).sum::<f32>() / chunk.len() as f32).sqrt();
@@ -162,7 +171,7 @@ fn pass2_per_frame(
     fps: u32,
     total_frames: usize,
 ) -> Vec<FrameFeatures> {
-    let samples_per_frame = sample_rate as f32 / fps as f32;
+    let samples_per_frame = (sample_rate / fps).max(1) as usize;
     let freq_resolution = sample_rate as f32 / FFT_SIZE as f32;
     let hann = hann_window(FFT_SIZE);
 
@@ -178,7 +187,7 @@ fn pass2_per_frame(
                 (fft, fft_input)
             },
             |(fft, fft_input), frame_idx| {
-                let center = (frame_idx as f32 * samples_per_frame) as usize;
+                let center = (frame_idx as u64 * u64::from(sample_rate) / u64::from(fps)) as usize;
                 let start = center.saturating_sub(FFT_SIZE / 2);
                 let end = (start + FFT_SIZE).min(samples.len());
 
@@ -216,8 +225,8 @@ fn pass2_per_frame(
             let brilliance = band_energy(6000.0, 20000.0);
 
             // RMS
-            let frame_start = (center).saturating_sub(samples_per_frame as usize / 2);
-            let frame_end = (frame_start + samples_per_frame as usize).min(samples.len());
+            let frame_start = center.saturating_sub(samples_per_frame / 2);
+            let frame_end = (frame_start + samples_per_frame).min(samples.len());
             let frame_samples = &samples[frame_start..frame_end];
             let rms = if frame_samples.is_empty() {
                 0.0
@@ -495,4 +504,21 @@ fn hann_window(size: usize) -> Vec<f32> {
             0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (size - 1) as f32).cos())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::frame_count;
+
+    #[test]
+    fn count_frames_at_exact_and_partial_intervals() {
+        assert_eq!(frame_count(0, 48_000, 30).unwrap(), 0);
+        assert_eq!(frame_count(1, 48_000, 30).unwrap(), 1);
+        assert_eq!(frame_count(28_800, 48_000, 25).unwrap(), 15);
+        assert_eq!(frame_count(385_600, 48_000, 30).unwrap(), 241);
+        assert_eq!(frame_count(385_601, 48_000, 30).unwrap(), 242);
+        assert_eq!(frame_count(44_100 * 3600 + 1, 44_100, 59).unwrap(), 212_401);
+        assert!(frame_count(1, 0, 30).is_err());
+        assert!(frame_count(usize::MAX, 1, 2).is_err());
+    }
 }

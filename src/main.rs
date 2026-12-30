@@ -357,6 +357,7 @@ fn main() -> Result<()> {
     log::info!("Analyzing audio...");
     let (global, frames) = audio::analysis::analyze(&audio_data, cli.fps, cli.smoothing)?;
 
+    drop(audio_data);
     let total_frames = frames.len();
     anyhow::ensure!(total_frames > 0, "Audio produced no video frames");
     log::info!("Total frames: {}, Duration: {:.1}s", total_frames, global.duration);
@@ -407,7 +408,7 @@ fn main() -> Result<()> {
         mapped_at_creation: false,
     });
 
-    let num_fft_bins = if frames.is_empty() { 1024 } else { frames[0].fft_bins.len() };
+    let num_fft_bins = frames[0].fft_bins.len();
     let fft_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("fft_buffer"),
         size: (num_fft_bins * std::mem::size_of::<f32>()) as u64,
@@ -415,7 +416,7 @@ fn main() -> Result<()> {
         mapped_at_creation: false,
     });
 
-    let num_waveform = if frames.is_empty() { 512 } else { frames[0].waveform.len() };
+    let num_waveform = frames[0].waveform.len();
     let waveform_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("waveform_buffer"),
         size: (num_waveform * std::mem::size_of::<f32>()) as u64,
@@ -605,7 +606,7 @@ fn main() -> Result<()> {
         .transpose()?;
     let mut encoder = Encoder::new(&gpu, &cli, input, &pp_chain)?;
 
-    for (frame_idx, frame) in frames.iter().enumerate() {
+    for (frame_idx, frame) in frames.into_iter().enumerate() {
         // Advance to the correct template slot
         while current_slot_idx + 1 < slots.len()
             && frame_idx >= slots[current_slot_idx].end_frame
@@ -616,7 +617,7 @@ fn main() -> Result<()> {
         let slot = &slots[current_slot_idx];
 
         // Update uniforms
-        let uniforms = build_uniforms(frame, frame_idx as u32, cli.width, cli.height, cli.fps, global.duration);
+        let uniforms = build_uniforms(&frame, frame_idx as u32, cli.width, cli.height, cli.fps, global.duration);
         gpu.queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         gpu.queue.write_buffer(&fft_buffer, 0, bytemuck::cast_slice(&frame.fft_bins));
         gpu.queue.write_buffer(&waveform_buffer, 0, bytemuck::cast_slice(&frame.waveform));
