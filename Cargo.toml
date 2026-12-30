@@ -35,6 +35,8 @@ rubato = { version = "4", optional = true }
 hf-hub = { version = "1", optional = true, features = ["blocking", "rustls-tls"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLTexture"] }
 whisper-rs = { version = "0.16", optional = true, features = ["metal"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
@@ -43,6 +45,9 @@ whisper-rs = { version = "0.16", optional = true }
 [features]
 default = []
 subtitles = ["dep:whisper-rs", "rubato", "hf-hub"]
+
+[build-dependencies]
+cc = "1"
 
 [dev-dependencies]
 # Same version as wgpu, so tests can validate WGSL (uniformity rules, types)

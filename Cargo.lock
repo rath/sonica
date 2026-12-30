@@ -3207,6 +3207,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "cc",
  "clap",
  "dirs",
  "env_logger",
@@ -3216,6 +3217,8 @@ dependencies = [
  "indicatif",
  "log",
  "naga",
+ "objc2",
+ "objc2-metal",
  "pollster",
  "rayon",
  "reqwest",

@@ -16,11 +16,11 @@ use std::collections::HashMap;
 use cli::Cli;
 use render::gpu::GpuContext;
 use render::pipeline::{ComputePipelineWrapper, FrameUniforms, RenderPipeline};
-use render::frame::{self, ReadbackRing, TEXTURE_FORMAT};
+use render::frame::{self, TEXTURE_FORMAT};
 use render::overlay::{OverlayBatch, OverlayRenderer};
 use render::postprocess::PostProcessChain;
 use render::text::{load_font_from_url, TextOverlay};
-use encode::ffmpeg::FfmpegEncoder;
+use encode::Encoder;
 use audio::features::SmoothedFrame;
 use templates::loader;
 
@@ -141,11 +141,11 @@ fn main() -> Result<()> {
         if !from_command_line(&matches, "fps") {
             cli.fps = cfg.output.fps;
         }
-        if !from_command_line(&matches, "crf") {
-            cli.crf = cfg.output.crf;
-        }
         if !from_command_line(&matches, "codec") {
             cli.codec = cfg.output.codec;
+        }
+        if !from_command_line(&matches, "crf") && !cli.native_codec() {
+            cli.crf = cfg.output.crf;
         }
         if !from_command_line(&matches, "smoothing") {
             cli.smoothing = cfg.audio.smoothing;
@@ -218,6 +218,9 @@ fn main() -> Result<()> {
     // Validate once, after the merge, so config-sourced values get the same
     // checks as CLI-passed ones.
     cli::validate(&cli)?;
+    if cli.native_codec() && !cli.transcribe_only && from_command_line(&matches, "crf") {
+        anyhow::bail!("AVFoundation does not support --crf. Use --bitrate or the system default.");
+    }
 
     // List templates mode. Prints the name you pass to -t, not the manifest's
     // display name, which is not a valid value for the flag.
@@ -388,7 +391,13 @@ fn main() -> Result<()> {
     // 4. Initialize GPU
     log::info!("Initializing GPU...");
     let gpu = GpuContext::new(cli.backend.as_deref())?;
-    let target = frame::target(&gpu.device, cli.width, cli.height);
+    let output_format = if cli.native_codec() { encode::NATIVE_FORMAT } else { TEXTURE_FORMAT };
+    let pp_chain = PostProcessChain::new(
+        &gpu.device, cli.width, cli.height, &effects, output_format,
+    )?;
+    if !effects.is_empty() {
+        log::info!("Post-processing effects: {:?}", effects);
+    }
 
     // 5. Create shared GPU buffers
     let uniform_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -435,7 +444,7 @@ fn main() -> Result<()> {
         let tmpl = loader::load_template(name)?;
         let shader_src =
             loader::inject_params(&tmpl.fragment_shader, &tmpl.manifest, &param_overrides)?;
-        let pipeline = RenderPipeline::new(&gpu.device, &shader_src, TEXTURE_FORMAT)?;
+        let pipeline = RenderPipeline::new(&gpu.device, &shader_src, pp_chain.template_format())?;
 
         let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("main_bind_group"),
@@ -484,26 +493,6 @@ fn main() -> Result<()> {
             end_frame,
         });
     }
-
-    // 7b. Post-processing chain
-    let pp_chain = PostProcessChain::new(&gpu.device, &target, &effects)?;
-    if !effects.is_empty() {
-        log::info!("Post-processing effects: {:?}", effects);
-    }
-
-    // 8. Start FFmpeg encoder
-    log::info!("Starting FFmpeg encoder...");
-    let mut encoder = FfmpegEncoder::new(
-        &cli.output,
-        input,
-        cli.width,
-        cli.height,
-        cli.fps,
-        &cli.codec,
-        &cli.pix_fmt,
-        cli.crf,
-        cli.bitrate.as_deref(),
-    )?;
 
     // 8. Text overlay
     let font_bytes = if let Some(ref font_url) = cli.font_url {
@@ -611,19 +600,10 @@ fn main() -> Result<()> {
     };
 
     let mut batch = OverlayBatch::default();
-    let mut overlay_pass = if labels.enabled() {
-        // Blend in the encoded color space used by font colors and alpha.
-        let format = wgpu::TextureFormat::Rgba8Unorm;
-        let view = pp_chain.output().create_view(&wgpu::TextureViewDescriptor {
-            format: Some(format),
-            ..Default::default()
-        });
-        Some((OverlayRenderer::new(&gpu.device, format)?, view))
-    } else {
-        None
-    };
-    let mut ring = ReadbackRing::new(&gpu.device, pp_chain.output())?;
-    let mut pixels = Vec::new();
+    let mut overlay_pass = labels.enabled()
+        .then(|| OverlayRenderer::new(&gpu.device, output_format.remove_srgb_suffix()))
+        .transpose()?;
+    let mut encoder = Encoder::new(&gpu, &cli, input, &pp_chain)?;
 
     for (frame_idx, frame) in frames.iter().enumerate() {
         // Advance to the correct template slot
@@ -634,11 +614,6 @@ fn main() -> Result<()> {
             log::info!("Switching to template: {}", slots[current_slot_idx].name);
         }
         let slot = &slots[current_slot_idx];
-
-        if !ring.has_free_slot() {
-            anyhow::ensure!(ring.collect_oldest(&gpu, &mut pixels)?, "Readback ring empty");
-            encoder.write_frame(&mut pixels)?;
-        }
 
         // Update uniforms
         let uniforms = build_uniforms(frame, frame_idx as u32, cli.width, cli.height, cli.fps, global.duration);
@@ -652,31 +627,26 @@ fn main() -> Result<()> {
             // Requires output buffer binding and workgroup size configuration
         }
 
-        let mut commands = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("frame"),
-        });
-        frame::draw_fullscreen(
-            &mut commands, "template", &target, &slot.pipeline.pipeline, &slot.bind_group,
-        );
-        pp_chain.run(&mut commands, &gpu.queue, frame.time);
-        if let Some((pass, view)) = &mut overlay_pass {
-            labels.compose(&mut batch, frame.time);
-            pass.draw(&gpu.device, &gpu.queue, &mut commands, view, &mut batch)?;
-        }
-        ring.queue_readback(&mut commands, pp_chain.output())?;
-        gpu.queue.submit([commands.finish()]);
+        encoder.render(&gpu, |commands, output, overlay| {
+            frame::draw_fullscreen(
+                commands, "template", pp_chain.template_target(output),
+                &slot.pipeline.pipeline, &slot.bind_group,
+            );
+            pp_chain.run(commands, &gpu.queue, frame.time, output);
+            if let Some(pass) = &mut overlay_pass {
+                labels.compose(&mut batch, frame.time);
+                pass.draw(&gpu.device, &gpu.queue, commands, overlay, &mut batch)?;
+            }
+            Ok(())
+        })?;
         pb.inc(1);
-    }
-
-    while ring.collect_oldest(&gpu, &mut pixels)? {
-        encoder.write_frame(&mut pixels)?;
     }
 
     pb.finish_with_message("Rendering complete");
 
     // 10. Finish encoding
     log::info!("Finishing encoding...");
-    encoder.finish(total_frames)?;
+    encoder.finish(&gpu, total_frames, input, &cli.output)?;
 
     log::info!("Done! Output: {}", cli.output.display());
     Ok(())

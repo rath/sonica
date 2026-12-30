@@ -101,7 +101,7 @@ pub struct Cli {
     )]
     pub output: PathBuf,
 
-    /// H.264 quality (0-51, lower = better). Ignored when --bitrate is set
+    /// FFmpeg quality (0-51, lower = better). Ignored when --bitrate is set
     #[arg(long, default_value_t = 18, help_heading = "Output & Encoding")]
     pub crf: u32,
 
@@ -109,7 +109,7 @@ pub struct Cli {
     #[arg(short, long, help_heading = "Output & Encoding")]
     pub bitrate: Option<String>,
 
-    /// FFmpeg video codec
+    /// FFmpeg video codec, or h264_avfoundation / hevc_avfoundation on macOS
     #[arg(
         long,
         default_value = "libx264",
@@ -246,6 +246,30 @@ pub struct Cli {
     pub config: Option<PathBuf>,
 }
 
+impl Cli {
+    pub fn native_codec(&self) -> bool {
+        matches!(self.codec.as_str(), "h264_avfoundation" | "hevc_avfoundation")
+    }
+
+    /// Only an omitted bitrate selects the system default.
+    pub fn native_bitrate(&self) -> Result<u64> {
+        let Some(rate) = self.bitrate.as_deref() else { return Ok(0) };
+        let (number, scale) = match rate.as_bytes().last() {
+            Some(b'k' | b'K') => (&rate[..rate.len() - 1], 1_000.0),
+            Some(b'm' | b'M') => (&rate[..rate.len() - 1], 1_000_000.0),
+            Some(b'g' | b'G') => (&rate[..rate.len() - 1], 1_000_000_000.0),
+            _ => (rate, 1.0),
+        };
+        let bps = number.parse::<f64>().unwrap_or(f64::NAN) * scale;
+        anyhow::ensure!(
+            number.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+                && (1.0..=f64::from(i32::MAX)).contains(&bps),
+            "Invalid AVFoundation --bitrate '{rate}', expected positive bits/s, 2400k or 5M"
+        );
+        Ok(bps.round() as u64)
+    }
+}
+
 /// Reject values that would misbehave mid-pipeline instead of producing a
 /// silent failure: zero-sized output panics wgpu, zero fps yields zero frames,
 /// smoothing of 1.0 freezes the EMA (higher would amplify history), and libx264
@@ -276,6 +300,23 @@ pub fn validate(cli: &Cli) -> Result<()> {
             "--smoothing must be in 0.0..=0.99 (1.0 would freeze all motion), got {}",
             cli.smoothing
         );
+    }
+    if cli.native_codec() && !cli.transcribe_only {
+        anyhow::ensure!(cfg!(target_os = "macos"), "AVFoundation requires macOS and Metal");
+        let backend = cli.backend.as_deref().unwrap_or("auto");
+        anyhow::ensure!(
+            backend.eq_ignore_ascii_case("metal") || backend.eq_ignore_ascii_case("auto"),
+            "AVFoundation requires --backend metal or auto"
+        );
+        anyhow::ensure!(
+            (cli.width | cli.height) & 1 == 0 && cli.pix_fmt == "yuv420p",
+            "AVFoundation requires even dimensions and --pix-fmt yuv420p"
+        );
+        anyhow::ensure!(
+            cli.output.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")),
+            "AVFoundation requires an MP4 output file"
+        );
+        cli.native_bitrate()?;
     }
     if cli.bitrate.is_none() && cli.crf > 51 {
         anyhow::bail!(
@@ -310,6 +351,21 @@ mod tests {
         // test panic instead of exiting the whole test runner process.
         let matches = Cli::command().try_get_matches_from(args).unwrap();
         Cli::from_arg_matches(&matches).unwrap()
+    }
+
+    #[test]
+    fn native_bitrates_are_scaled_and_checked() {
+        let mut cli = cli_from(&["sonica", "track.wav", "--codec", "hevc_avfoundation"]);
+        assert!(cli.native_codec());
+        assert_eq!(cli.native_bitrate().unwrap(), 0);
+        for (value, bps) in [("500000", 500_000), ("2400k", 2_400_000), ("4.5M", 4_500_000)] {
+            cli.bitrate = Some(value.into());
+            assert_eq!(cli.native_bitrate().unwrap(), bps);
+        }
+        for value in ["", "0", "-1", "2MB", "nan", "9G", "12.3.4k", "가"] {
+            cli.bitrate = Some(value.into());
+            assert!(cli.native_bitrate().is_err(), "{value}");
+        }
     }
 
     #[test]

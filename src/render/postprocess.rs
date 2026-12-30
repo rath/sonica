@@ -110,59 +110,81 @@ struct PostProcessPass {
     uniform_buffer: wgpu::Buffer,
     strength: f32,
     bind_group: wgpu::BindGroup,
-    destination: wgpu::TextureView,
+    source: wgpu::TextureView,
     name: String,
 }
 
 pub struct PostProcessChain {
     passes: Vec<PostProcessPass>,
-    output: wgpu::TextureView,
+    output_format: wgpu::TextureFormat,
 }
 
 impl PostProcessChain {
     pub fn new(
         device: &wgpu::Device,
-        input: &wgpu::TextureView,
+        width: u32,
+        height: u32,
         effects: &[String],
+        output_format: wgpu::TextureFormat,
     ) -> Result<Self> {
-        // The template target doubles as the first ping-pong texture. Only
-        // effect chains need a second one, and each pass has a fixed source.
-        let mut output = input.clone();
-        let mut passes = Vec::new();
+        // Only intermediate passes need persistent textures. The last pass
+        // can target a different encoder surface on every frame.
         let expanded = expand_effects(effects)?;
-        if !expanded.is_empty() {
-            let mut destination = frame::target(device, input.texture().width(), input.texture().height());
-            for effect in expanded {
-                let shader = get_effect_shader(&effect.name)
-                    .ok_or_else(|| anyhow::anyhow!("Unknown effect: {}", effect.name))?;
-                passes.push(PostProcessPass::new(
-                    device,
-                    &shader,
-                    &effect.name,
-                    effect.strength,
-                    &output,
-                    &destination,
-                )?);
-                std::mem::swap(&mut output, &mut destination);
-            }
+        let inputs: Vec<_> = (0..expanded.len().min(2))
+            .map(|_| frame::target(device, width, height))
+            .collect();
+        let mut passes = Vec::with_capacity(expanded.len());
+        for (index, effect) in expanded.iter().enumerate() {
+            let shader = get_effect_shader(&effect.name)
+                .ok_or_else(|| anyhow::anyhow!("Unknown effect: {}", effect.name))?;
+            let format = if index + 1 == expanded.len() {
+                output_format
+            } else {
+                TEXTURE_FORMAT
+            };
+            passes.push(PostProcessPass::new(
+                device,
+                &shader,
+                &effect.name,
+                effect.strength,
+                &inputs[index % 2],
+                format,
+            )?);
         }
-        Ok(Self { passes, output })
+        Ok(Self { passes, output_format })
     }
 
-    pub fn output(&self) -> &wgpu::Texture {
-        self.output.texture()
+    pub fn template_format(&self) -> wgpu::TextureFormat {
+        if self.passes.is_empty() { self.output_format } else { TEXTURE_FORMAT }
     }
 
-    pub fn run(&self, encoder: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, time: f32) {
-        for pass in &self.passes {
+    pub fn template_target<'a>(&'a self, output: &'a wgpu::TextureView) -> &'a wgpu::TextureView {
+        self.passes.first().map_or(output, |pass| &pass.source)
+    }
+
+    /// The portable encoder can read back from the other ping-pong target
+    /// after the last pass, saving a separate output texture.
+    pub fn reusable_output(&self) -> Option<&wgpu::TextureView> {
+        self.passes.iter().rev().nth(1).map(|pass| &pass.source)
+    }
+
+    pub fn run(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        queue: &wgpu::Queue,
+        time: f32,
+        output: &wgpu::TextureView,
+    ) {
+        for (index, pass) in self.passes.iter().enumerate() {
             let uniforms = PostProcessUniforms {
-                resolution: [self.output().width() as f32, self.output().height() as f32],
+                resolution: [output.texture().width() as f32, output.texture().height() as f32],
                 time,
                 intensity: pass.strength,
             };
             queue.write_buffer(&pass.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+            let destination = self.passes.get(index + 1).map_or(output, |next| &next.source);
             frame::draw_fullscreen(
-                encoder, &pass.name, &pass.destination, &pass.pipeline, &pass.bind_group,
+                encoder, &pass.name, destination, &pass.pipeline, &pass.bind_group,
             );
         }
     }
@@ -175,7 +197,7 @@ impl PostProcessPass {
         name: &str,
         strength: f32,
         source: &wgpu::TextureView,
-        destination: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
     ) -> Result<Self> {
         super::pipeline::with_error_scope(
             device,
@@ -244,7 +266,7 @@ impl PostProcessPass {
                         module: &shader,
                         entry_point: Some("fs_main"),
                         targets: &[Some(wgpu::ColorTargetState {
-                            format: TEXTURE_FORMAT,
+                            format,
                             blend: Some(wgpu::BlendState::REPLACE),
                             write_mask: wgpu::ColorWrites::ALL,
                         })],
@@ -291,7 +313,7 @@ impl PostProcessPass {
                     uniform_buffer,
                     strength,
                     bind_group,
-                    destination: destination.clone(),
+                    source: source.clone(),
                     name: name.to_string(),
                 }
             },
