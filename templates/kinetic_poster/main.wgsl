@@ -44,8 +44,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let margin = 0.08;
     let top_rule = poster_rect(uv, vec2<f32>(margin, 0.074), vec2<f32>(1.0 - margin, 0.076));
     color = mix(color, ink, top_rule * 0.75);
-    let tab_width = 0.10 + 0.055 * energy;
-    let tab_x = margin + (0.64 + 0.06 * sin(drift)) * motion / 2.0;
+    let tab_width = 0.10 + 0.055 * energy * motion;
+    let tab_x = 0.5 - tab_width * 0.5 + 0.14 * sin(drift) * motion;
     let tab = poster_rect(uv, vec2<f32>(tab_x, 0.058), vec2<f32>(tab_x + tab_width, 0.092));
     color = mix(color, accent, tab);
 
@@ -62,17 +62,29 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let texel = 1.0 / vec2<f32>(textureDimensions(poster_text));
     let weight = PARAM_WEIGHT;
     var coverage = poster_coverage(title_uv);
-    coverage = max(coverage, poster_coverage(title_uv + vec2<f32>(texel.x * weight, 0.0)));
-    coverage = max(coverage, poster_coverage(title_uv - vec2<f32>(texel.x * weight, 0.0)));
-    coverage = max(coverage, poster_coverage(title_uv + vec2<f32>(0.0, texel.y * weight)));
-    coverage = max(coverage, poster_coverage(title_uv - vec2<f32>(0.0, texel.y * weight)));
+    // Fill every intervening texel. Sampling only at the outer radius leaves
+    // disconnected echoes around thin strokes when the requested weight is
+    // larger than their original width. The manifest caps this at four steps.
+    for (var step = 1; step <= i32(ceil(weight)); step++) {
+        let radius = min(f32(step), weight);
+        coverage = max(coverage, poster_coverage(title_uv + vec2<f32>(texel.x * radius, 0.0)));
+        coverage = max(coverage, poster_coverage(title_uv - vec2<f32>(texel.x * radius, 0.0)));
+        coverage = max(coverage, poster_coverage(title_uv + vec2<f32>(0.0, texel.y * radius)));
+        coverage = max(coverage, poster_coverage(title_uv - vec2<f32>(0.0, texel.y * radius)));
+        let diagonal = texel * (radius * 0.70710678);
+        coverage = max(coverage, poster_coverage(title_uv + diagonal));
+        coverage = max(coverage, poster_coverage(title_uv - diagonal));
+        coverage = max(coverage, poster_coverage(title_uv + vec2<f32>(diagonal.x, -diagonal.y)));
+        coverage = max(coverage, poster_coverage(title_uv + vec2<f32>(-diagonal.x, diagonal.y)));
+    }
     color = mix(color, ink, coverage);
 
     // One graphic gesture below the title: a solid disk with an offset cutout
     // and thin orbit. Its position reacts slowly; the beat only adjusts the cut.
-    let center = vec2<f32>(0.70 + 0.025 * sin(drift * 0.55) * motion, select(0.735, 0.785, portrait));
+    let center_x = select(0.70, 0.65, portrait) + select(0.025, 0.018, portrait) * sin(drift * 0.55) * motion;
+    let center = vec2<f32>(center_x, select(0.735, 0.785, portrait));
     let p = (uv - center) * u.resolution / min(u.resolution.x, u.resolution.y);
-    let radius = select(0.132, 0.17, portrait) * (1.0 + 0.06 * energy * motion);
+    let radius = select(0.132, 0.14, portrait) * (1.0 + 0.06 * energy * motion);
     let aa = 1.0 / min(u.resolution.x, u.resolution.y);
     let disk = 1.0 - smoothstep(radius - aa, radius + aa, length(p));
     color = mix(color, accent, disk);
@@ -89,7 +101,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let bands = vec3<f32>(u.bass, u.mid, u.high);
     for (var i = 0u; i < 3u; i++) {
         let row = band_top + f32(i) * 0.028;
-        let length = 0.08 + (0.10 + 0.025 * f32(i)) * bands[i];
+        let length = 0.08 + (0.10 + 0.025 * f32(i)) * bands[i] * motion;
         let mark = poster_rect(uv, vec2<f32>(margin, row), vec2<f32>(margin + length, row + 0.008));
         color = mix(color, select(ink, accent, i == 0u), mark);
     }
