@@ -585,12 +585,14 @@ fn main() -> Result<()> {
             cli.subtitle_margin_bottom,
             !cli.no_subtitle_karaoke,
         )?;
-        Ok(subtitle::render::SubtitleRenderer::new(
+        let renderer = subtitle::render::SubtitleRenderer::new(
             cues,
             sub_overlay,
             cli.subtitle_max_chars,
             style,
-        ))
+        );
+        renderer.validate_viewport(cli.width, cli.height, cli.fps, total_frames)?;
+        Ok(renderer)
     }).transpose()?;
 
     // 9. Render loop

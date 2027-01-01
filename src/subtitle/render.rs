@@ -65,9 +65,8 @@ pub struct SubtitleRenderer {
     overlay: TextOverlay,
     max_chars_per_line: usize,
     style: SubtitleStyle,
-    /// Wrapping depends on the viewport width as well as the font and the
-    /// character limit. Reuse each layout while its cue and width are unchanged.
-    layouts: RefCell<HashMap<(usize, u32), CachedCueLayout>>,
+    /// Wrapping and pagination depend on the entire viewport.
+    layouts: RefCell<HashMap<(usize, u32, u32), CachedCueLayout>>,
     /// Running maximum of cue end times, so "no cue is active" resolves with
     /// a single binary search instead of scanning backwards over every cue
     /// that started earlier.
@@ -118,11 +117,52 @@ struct CachedLine {
     word_w: Vec<f32>,
 }
 
-/// Layout of one cue at a particular viewport width.
-struct CachedCueLayout {
-    lines: Vec<CachedLine>,
+/// One page references a contiguous range of wrapped lines without copying
+/// either the text or its word timing.
+struct CachedPage {
+    lines: std::ops::Range<usize>,
+    start_time: f32,
     bg_w: u32,
     bg_h: u32,
+}
+
+struct LayoutGeometry {
+    text_width: u32,
+    line_height: u32,
+    line_spacing: u32,
+    pad_x: u32,
+    pad_top: u32,
+    pad_bottom: u32,
+    margin_bottom: u32,
+    max_lines: u32,
+}
+
+impl LayoutGeometry {
+    fn line_step(&self) -> u32 {
+        self.line_height.saturating_add(self.line_spacing)
+    }
+
+    fn page_height(&self, lines: usize) -> u32 {
+        (lines as u32)
+            .saturating_mul(self.line_step())
+            .saturating_sub(self.line_spacing)
+            .saturating_add(self.pad_top)
+            .saturating_add(self.pad_bottom)
+    }
+}
+
+/// Layout of one cue at a particular viewport size.
+struct CachedCueLayout {
+    lines: Vec<CachedLine>,
+    pages: Vec<CachedPage>,
+    geometry: LayoutGeometry,
+}
+
+impl CachedCueLayout {
+    fn page_at(&self, time: f32) -> Option<&CachedPage> {
+        let index = self.pages.partition_point(|page| page.start_time <= time);
+        self.pages.get(index.saturating_sub(1))
+    }
 }
 
 impl SubtitleRenderer {
@@ -137,40 +177,132 @@ impl SubtitleRenderer {
 
         let karaoke = !self.cues[cue_idx].words.is_empty() && self.style.karaoke;
 
-        let layout = self.layout_for(cue_idx, width);
-
-        if karaoke {
-            self.render_karaoke(batch, width, height, &layout, time);
-        } else {
-            self.render_plain(batch, width, height, &layout);
+        let layout = self.layout_for(cue_idx, width, height);
+        if let Some(page) = layout.page_at(time) {
+            self.render_page(batch, width, height, &layout, page, time, karaoke);
         }
     }
 
-    /// Lazily build and memoize the layout for a cue (first time it shows).
-    fn layout_for(&self, cue_idx: usize, width: u32) -> std::cell::Ref<'_, CachedCueLayout> {
+    /// Check every cue before encoding begins. A caption that cannot fit even
+    /// one complete glyph line must fail rather than lose text outside the frame.
+    pub fn validate_viewport(
+        &self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        frame_count: usize,
+    ) -> Result<()> {
+        if self.cues.is_empty() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            fps > 0,
+            "Subtitle validation requires a positive frame rate"
+        );
+        let font_size = self.overlay.font_size();
+        anyhow::ensure!(
+            font_size.is_finite() && font_size > 0.0,
+            "Subtitle font size must be finite and positive"
+        );
+        let geometry = self.geometry(width, height);
+        anyhow::ensure!(geometry.text_width > 0 && geometry.max_lines > 0,
+            "Subtitles cannot fit a complete line in {width}x{height}; reduce --subtitle-font-size, --subtitle-outline-width or --subtitle-margin-bottom");
+        let outline = i64::from(self.style.outline_width);
+        for (cue_idx, cue) in self.cues.iter().enumerate() {
+            let layout = self.layout_for(cue_idx, width, height);
+            if layout.pages.len() > 1 {
+                for (page_idx, page) in layout.pages.iter().enumerate() {
+                    let frame = first_frame_at_or_after(page.start_time, fps, frame_count);
+                    let time = frame as f32 / fps as f32;
+                    let before_end = layout
+                        .pages
+                        .get(page_idx + 1)
+                        .map_or(time <= cue.end_time, |next| time < next.start_time);
+                    anyhow::ensure!(frame < frame_count && before_end,
+                        "Subtitle cue {} page {} has no rendered frame at {fps} fps; extend or move the cue within the video, increase --fps, or reduce --subtitle-font-size",
+                        cue_idx + 1, page_idx + 1);
+                }
+            }
+            for page in &layout.pages {
+                let y = height - geometry.margin_bottom - page.bg_h + geometry.pad_top;
+                for (row, line) in layout.lines[page.lines.clone()].iter().enumerate() {
+                    anyhow::ensure!(line.width <= geometry.text_width,
+                        "A subtitle grapheme in cue {} does not fit {width}x{height}; reduce --subtitle-font-size or --subtitle-outline-width", cue_idx + 1);
+                    if let Some([left, top, right, bottom]) = self.overlay.ink_bounds(&line.text) {
+                        let x = i64::from((width - line.width) / 2);
+                        let y = i64::from(y) + row as i64 * i64::from(geometry.line_step());
+                        anyhow::ensure!(x + left - outline >= 0 && x + right + outline <= i64::from(width)
+                            && y + top - outline >= 0
+                            && y + bottom + outline <= i64::from(height - geometry.margin_bottom),
+                            "Subtitle glyphs in cue {} do not fit {width}x{height}; reduce --subtitle-font-size or --subtitle-outline-width", cue_idx + 1);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn geometry(&self, width: u32, height: u32) -> LayoutGeometry {
+        let font_size = self.overlay.font_size();
+        let line_height = (font_size.ceil() as u32).max(1);
+        let line_spacing = (font_size * 0.2) as u32;
+        let outline = self.style.outline_width;
+        let pad_x = ((font_size * 0.6) as u32).max(outline);
+        let pad_top = ((font_size * 0.3) as u32).max(outline);
+        let pad_bottom = ((font_size * 0.55) as u32).max(outline);
+        let margin_bottom = (height as f32 * self.style.margin_bottom) as u32;
+        let body_height = height
+            .saturating_sub(margin_bottom)
+            .saturating_sub(pad_top)
+            .saturating_sub(pad_bottom);
+        let max_lines = if body_height < line_height {
+            0
+        } else {
+            1 + (body_height - line_height) / line_height.saturating_add(line_spacing)
+        };
+        LayoutGeometry {
+            text_width: width.saturating_sub(pad_x.saturating_mul(2)),
+            line_height,
+            line_spacing,
+            pad_x,
+            pad_top,
+            pad_bottom,
+            margin_bottom,
+            max_lines,
+        }
+    }
+
+    /// Lazily memoize layouts for callers that render directly. The CLI calls
+    /// validate_viewport first, building and checking them before opening output.
+    fn layout_for(
+        &self,
+        cue_idx: usize,
+        width: u32,
+        height: u32,
+    ) -> std::cell::Ref<'_, CachedCueLayout> {
         {
             let mut layouts = self.layouts.borrow_mut();
             layouts
-                .entry((cue_idx, width))
-                .or_insert_with(|| self.build_layout(cue_idx, width));
+                .entry((cue_idx, width, height))
+                .or_insert_with(|| self.build_layout(cue_idx, width, height));
         }
         std::cell::Ref::map(self.layouts.borrow(), |map| {
-            map.get(&(cue_idx, width)).expect("layout inserted above")
+            map.get(&(cue_idx, width, height))
+                .expect("layout inserted above")
         })
     }
 
-    fn build_layout(&self, cue_idx: usize, viewport_width: u32) -> CachedCueLayout {
+    fn build_layout(
+        &self,
+        cue_idx: usize,
+        viewport_width: u32,
+        viewport_height: u32,
+    ) -> CachedCueLayout {
         let cue = &self.cues[cue_idx];
-        let font_size = self.overlay.font_size() as u32;
-        let line_spacing = (font_size as f32 * 0.2) as u32;
-        let pad_x = (font_size as f32 * 0.6) as u32;
-        let pad_top = (font_size as f32 * 0.3) as u32;
-        let pad_bottom = (font_size as f32 * 0.55) as u32;
-        let max_width = viewport_width.saturating_sub(pad_x * 2).max(1);
-
-        // Karaoke path: split the timed words into lines; otherwise wrap the
-        // plain text. Both produce joined lines with cached widths.
-        let use_words = !cue.words.is_empty() && self.style.karaoke;
+        let geometry = self.geometry(viewport_width, viewport_height);
+        let max_width = geometry.text_width;
+        // Word timing still controls page turns when karaoke coloring is off.
+        let use_words = !cue.words.is_empty();
 
         let mut lines: Vec<CachedLine> = Vec::new();
         if use_words {
@@ -219,83 +351,105 @@ impl SubtitleRenderer {
             }
         }
 
-        let total_text_height =
-            lines.len() as u32 * font_size + lines.len().saturating_sub(1) as u32 * line_spacing;
-        let max_line_width = lines.iter().map(|line| line.width).max().unwrap_or(0);
-
+        let total_characters: usize = lines
+            .iter()
+            .map(|line| character_count(&line.text).max(1))
+            .sum();
+        let mut characters_before = 0;
+        let mut pages: Vec<CachedPage> = Vec::new();
+        let page_size = geometry.max_lines.max(1) as usize;
+        for first in (0..lines.len()).step_by(page_size) {
+            let end = (first + page_size).min(lines.len());
+            let page_lines = &lines[first..end];
+            let start_time = if first == 0 {
+                cue.start_time
+            } else if let Some(word) = page_lines[0].words.first() {
+                word.start_time
+                    .clamp(cue.start_time, cue.end_time.max(cue.start_time))
+            } else {
+                cue.start_time
+                    + (cue.end_time - cue.start_time)
+                        * (characters_before as f64 / total_characters as f64) as f32
+            };
+            let start_time = pages
+                .last()
+                .map_or(start_time, |previous| start_time.max(previous.start_time));
+            let max_line_width = page_lines.iter().map(|line| line.width).max().unwrap_or(0);
+            pages.push(CachedPage {
+                lines: first..end,
+                start_time,
+                bg_w: max_line_width
+                    .saturating_add(geometry.pad_x.saturating_mul(2))
+                    .min(viewport_width),
+                bg_h: geometry.page_height(page_lines.len()),
+            });
+            characters_before += page_lines
+                .iter()
+                .map(|line| character_count(&line.text).max(1))
+                .sum::<usize>();
+        }
         CachedCueLayout {
-            bg_w: (max_line_width + pad_x * 2).min(viewport_width),
-            bg_h: total_text_height + pad_top + pad_bottom,
             lines,
+            pages,
+            geometry,
         }
     }
 
-    /// Karaoke-style rendering: dim base layer + bright overlay for spoken words.
-    fn render_karaoke(
+    #[allow(clippy::too_many_arguments)]
+    fn render_page(
         &self,
         batch: &mut OverlayBatch,
         width: u32,
         height: u32,
         layout: &CachedCueLayout,
+        page: &CachedPage,
         time: f32,
+        karaoke: bool,
     ) {
-        let font_size = self.overlay.font_size() as u32;
-        let line_spacing = (font_size as f32 * 0.2) as u32;
-
-        let pad_top = (font_size as f32 * 0.3) as u32;
-        let pad_bottom = (font_size as f32 * 0.55) as u32;
-
-        let margin_bottom = (height as f32 * self.style.margin_bottom) as u32;
-        let bg_y = height.saturating_sub(margin_bottom + layout.bg_h);
-        let bg_x = if layout.bg_w < width {
-            (width - layout.bg_w) / 2
-        } else {
-            0
-        };
-
+        let geometry = &layout.geometry;
+        let bg_y = height
+            .saturating_sub(geometry.margin_bottom)
+            .saturating_sub(page.bg_h);
+        let bg_x = width.saturating_sub(page.bg_w) / 2;
         batch.push(
             [width, height],
             [bg_x as i32, bg_y as i32],
-            [layout.bg_w, layout.bg_h],
+            [page.bg_w, page.bg_h],
             self.style.background_color,
             None,
         );
-        let text_y = bg_y + pad_top;
-
-        for (i, line) in layout.lines.iter().enumerate() {
-            let line_y = text_y + i as u32 * (font_size + line_spacing);
-            let line_x = if line.width < width {
-                (width - line.width) / 2
-            } else {
-                0
-            };
-
-            // Pass 1: Draw entire line in dim color
+        let text_y = bg_y + geometry.pad_top;
+        for (row, line) in layout.lines[page.lines.clone()].iter().enumerate() {
+            let x = width.saturating_sub(line.width) / 2;
+            let y = text_y + row as u32 * geometry.line_step();
             self.overlay.composite_outlined(
                 batch,
                 width,
                 height,
                 &line.text,
-                line_x,
-                line_y,
-                self.style.dim_color,
+                x,
+                y,
+                if karaoke {
+                    self.style.dim_color
+                } else {
+                    self.style.text_color
+                },
                 self.style.outline_color,
                 self.style.outline_width,
             );
-
-            // Pass 2: Overdraw spoken portion in bright color
-            self.render_karaoke_highlight(
-                batch,
-                width,
-                height,
-                line,
-                line_x,
-                line_y,
-                time,
-                self.style.highlight_color,
-            );
+            if karaoke {
+                self.render_karaoke_highlight(
+                    batch,
+                    width,
+                    height,
+                    line,
+                    x,
+                    y,
+                    time,
+                    self.style.highlight_color,
+                );
+            }
         }
-        let _ = pad_bottom; // bottom padding lives inside layout.bg_h
     }
 
     /// Render the bright highlight over spoken words in a single line,
@@ -340,56 +494,6 @@ impl SubtitleRenderer {
         })
     }
 
-    /// Plain subtitle rendering (no karaoke), used as fallback when words are empty.
-    fn render_plain(
-        &self,
-        batch: &mut OverlayBatch,
-        width: u32,
-        height: u32,
-        layout: &CachedCueLayout,
-    ) {
-        let font_size = self.overlay.font_size() as u32;
-        let line_spacing = (font_size as f32 * 0.2) as u32;
-        let pad_top = (font_size as f32 * 0.3) as u32;
-
-        let margin_bottom = (height as f32 * self.style.margin_bottom) as u32;
-        let bg_y = height.saturating_sub(margin_bottom + layout.bg_h);
-        let bg_x = if layout.bg_w < width {
-            (width - layout.bg_w) / 2
-        } else {
-            0
-        };
-
-        batch.push(
-            [width, height],
-            [bg_x as i32, bg_y as i32],
-            [layout.bg_w, layout.bg_h],
-            self.style.background_color,
-            None,
-        );
-        let text_y = bg_y + pad_top;
-
-        for (i, line) in layout.lines.iter().enumerate() {
-            let x = if line.width < width {
-                (width - line.width) / 2
-            } else {
-                0
-            };
-            let y = text_y + i as u32 * (font_size + line_spacing);
-            self.overlay.composite_outlined(
-                batch,
-                width,
-                height,
-                &line.text,
-                x,
-                y,
-                self.style.text_color,
-                self.style.outline_color,
-                self.style.outline_width,
-            );
-        }
-    }
-
     /// Index of the latest cue that is active at `time`.
     fn find_active_cue_index(&self, time: f32) -> Option<usize> {
         let idx = self.cues.partition_point(|c| c.start_time <= time);
@@ -422,6 +526,23 @@ impl SubtitleRenderer {
     fn find_active_cue(&self, time: f32) -> Option<&SubtitleCue> {
         self.find_active_cue_index(time).map(|idx| &self.cues[idx])
     }
+}
+
+/// Search the same f32 timestamps that the renderer uses. Rounding a product
+/// with ceil() can select the wrong side of a page boundary at fractional
+/// frame intervals or large frame indices.
+fn first_frame_at_or_after(time: f32, fps: u32, frame_count: usize) -> usize {
+    let mut low = 0;
+    let mut high = frame_count;
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if middle as f32 / (fps as f32) < time {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
 }
 
 fn validate_fraction(name: &str, value: f32, maximum: f32) -> Result<()> {
@@ -667,10 +788,10 @@ mod tests {
             100,
             SubtitleStyle::default(),
         );
-        let wide = renderer.layout_for(0, 320);
+        let wide = renderer.layout_for(0, 320, 192);
         assert_eq!(wide.lines.len(), 1);
         drop(wide);
-        let narrow = renderer.layout_for(0, 96);
+        let narrow = renderer.layout_for(0, 96, 192);
         assert!(narrow.lines.len() > 1);
         assert!(narrow.lines.iter().all(|line| line.width <= 68));
         assert_eq!(
@@ -682,7 +803,221 @@ mod tests {
             text
         );
         drop(narrow);
-        assert_eq!(renderer.layouts.borrow().len(), 2);
+        let short = renderer.layout_for(0, 96, 80);
+        assert!(short.pages.len() > 1);
+        drop(short);
+        assert_eq!(renderer.layouts.borrow().len(), 3);
+    }
+
+    fn paged_renderer(cue: SubtitleCue, karaoke: bool) -> SubtitleRenderer {
+        let style =
+            SubtitleStyle::from_options(0.0, 0.0, "#FFFFFF", "#FFFFFF", "#000000", 0, 0.0, karaoke)
+                .unwrap();
+        SubtitleRenderer::new(
+            vec![cue],
+            TextOverlay::new(
+                24.0,
+                None,
+                Some(include_bytes!("../../assets/LiberationMono-Regular.ttf")),
+                None,
+            ),
+            2,
+            style,
+        )
+    }
+
+    #[test]
+    fn plain_pages_share_cue_time_in_proportion_to_text() {
+        let renderer = paged_renderer(make_cue("AA BB CC DD EE FF GG", 0.0, 14.0, vec![]), false);
+        renderer.validate_viewport(160, 80, 30, 600).unwrap();
+        let layout = renderer.layout_for(0, 160, 80);
+        assert_eq!(layout.pages.len(), 4);
+        assert_eq!(
+            layout
+                .pages
+                .iter()
+                .map(|page| page.start_time)
+                .collect::<Vec<_>>(),
+            [0.0, 4.0, 8.0, 12.0]
+        );
+        let mut shown = Vec::new();
+        for (time, expected) in [(1.0, "AA BB"), (5.0, "CC DD"), (9.0, "EE FF"), (13.0, "GG")] {
+            let page = layout.page_at(time).unwrap();
+            assert!(page.bg_h <= 80);
+            let text = layout.lines[page.lines.clone()]
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(text, expected);
+            shown.push(text);
+        }
+        assert_eq!(shown.join(" "), renderer.cues[0].text);
+        assert_eq!(layout.page_at(4.0).unwrap().lines, 2..4);
+    }
+
+    #[test]
+    fn every_page_requires_a_frame_before_the_video_ends() {
+        let renderer = paged_renderer(make_cue("AA BB CC DD EE FF GG", 0.0, 2.0, vec![]), false);
+        let error = renderer
+            .validate_viewport(160, 80, 1, 2)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("page 3 has no rendered frame"), "{error}");
+        assert!(error.contains("increase --fps"), "{error}");
+        renderer.validate_viewport(160, 80, 4, 8).unwrap();
+        // Raising fps cannot rescue pages scheduled after the last video frame.
+        assert!(renderer.validate_viewport(160, 80, 30, 30).is_err());
+        renderer.validate_viewport(160, 80, 30, 60).unwrap();
+    }
+
+    #[test]
+    fn page_boundaries_exclude_the_next_page_but_include_the_cue_end() {
+        let renderer = paged_renderer(make_cue("AA BB CC DD", 0.5, 1.5, vec![]), false);
+        // The first page is [0.5, 1.0), so the frame at 1.0 belongs to page 2.
+        let error = renderer
+            .validate_viewport(160, 80, 1, 2)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("page 1 has no rendered frame"), "{error}");
+
+        let renderer = paged_renderer(make_cue("AA BB CC DD", 0.0, 1.0, vec![]), false);
+        // The final page [0.5, 1.0] can use the frame exactly at the cue end.
+        renderer.validate_viewport(160, 80, 1, 2).unwrap();
+        assert!(renderer.validate_viewport(160, 80, 1, 1).is_err());
+
+        let renderer = paged_renderer(
+            make_cue(
+                "AA BB CC DD",
+                0.0,
+                1.0,
+                vec![
+                    tw("AA", 0.0, 0.2),
+                    tw("BB", 0.2, 0.4),
+                    tw("CC", 1.0, 1.0),
+                    tw("DD", 1.0, 1.0),
+                ],
+            ),
+            true,
+        );
+        // Even a zero-length final page is visible if a real frame lands there.
+        renderer.validate_viewport(160, 80, 1, 2).unwrap();
+    }
+
+    #[test]
+    fn frame_search_matches_exact_rendered_f32_timestamps() {
+        for fps in [24, 30, 60] {
+            for index in [1, 7, 131, 1001, 4095] {
+                let time = index as f32 / fps as f32;
+                assert_eq!(first_frame_at_or_after(time, fps, 5000), index);
+                let just_after = f32::from_bits(time.to_bits() + 1);
+                assert_eq!(first_frame_at_or_after(just_after, fps, 5000), index + 1);
+            }
+        }
+        assert_eq!(first_frame_at_or_after(0.0, 30, 0), 0);
+        assert_eq!(first_frame_at_or_after(2.0, 30, 30), 30);
+    }
+
+    #[test]
+    fn timed_pages_turn_at_their_first_word_without_changing_word_times() {
+        let words = vec![
+            tw("AA", 1.0, 1.5),
+            tw("BB", 2.0, 2.5),
+            tw("CC", 5.0, 5.5),
+            tw("DD", 6.0, 6.5),
+            tw("EE", 10.0, 10.5),
+            tw("FF", 11.0, 11.5),
+            tw("GG", 14.0, 14.5),
+        ];
+        for karaoke in [false, true] {
+            let renderer = paged_renderer(
+                make_cue("AA BB CC DD EE FF GG", 0.0, 16.0, words.clone()),
+                karaoke,
+            );
+            renderer.validate_viewport(160, 80, 30, 600).unwrap();
+            let layout = renderer.layout_for(0, 160, 80);
+            assert_eq!(
+                layout
+                    .pages
+                    .iter()
+                    .map(|page| page.start_time)
+                    .collect::<Vec<_>>(),
+                [0.0, 5.0, 10.0, 14.0]
+            );
+            assert_eq!(layout.page_at(4.9).unwrap().lines, 0..2);
+            assert_eq!(layout.page_at(5.0).unwrap().lines, 2..4);
+            for (index, time) in [1.1, 5.1, 10.1, 14.1].into_iter().enumerate() {
+                let page = layout.page_at(time).unwrap();
+                assert_eq!(page.lines.start, index * 2);
+            }
+            let retained: Vec<_> = layout.lines.iter().flat_map(|line| &line.words).collect();
+            for (actual, original) in retained.iter().zip(&words) {
+                assert_eq!(
+                    (&actual.text, actual.start_time, actual.end_time),
+                    (&original.text, original.start_time, original.end_time)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn impossible_viewports_fail_instead_of_clipping_a_line_or_grapheme() {
+        let renderer = paged_renderer(make_cue("AA", 0.0, 2.0, vec![]), false);
+        for (width, height) in [(160, 30), (25, 80)] {
+            let error = renderer
+                .validate_viewport(width, height, 30, 600)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("reduce --subtitle-font-size"), "{error}");
+        }
+        let renderer = SubtitleRenderer::new(
+            vec![make_cue("W", 0.0, 2.0, vec![])],
+            TextOverlay::new(
+                48.0,
+                None,
+                Some(include_bytes!("../../assets/LiberationMono-Regular.ttf")),
+                None,
+            ),
+            42,
+            SubtitleStyle::default(),
+        );
+        let error = renderer
+            .validate_viewport(80, 200, 30, 600)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("grapheme"), "{error}");
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter"]
+    fn gpu_each_plain_page_matches_its_complete_standalone_caption() -> Result<()> {
+        let gpu = crate::render::gpu::GpuContext::new(None)?;
+        let renderer = paged_renderer(make_cue("AA BB CC DD EE FF GG", 0.0, 14.0, vec![]), false);
+        renderer.validate_viewport(160, 80, 30, 600)?;
+        for (time, text) in [(1.0, "AA BB"), (5.0, "CC DD"), (9.0, "EE FF"), (13.0, "GG")] {
+            let expected = paged_renderer(make_cue(text, 0.0, 14.0, vec![]), false);
+            expected.validate_viewport(160, 80, 30, 600)?;
+            let mut batch = OverlayBatch::default();
+            renderer.render_frame(&mut batch, 160, 80, time);
+            let actual = crate::render::text::render_test_batch(
+                &gpu.device,
+                &gpu.queue,
+                &mut batch,
+                160,
+                80,
+            )?;
+            expected.render_frame(&mut batch, 160, 80, time);
+            let expected = crate::render::text::render_test_batch(
+                &gpu.device,
+                &gpu.queue,
+                &mut batch,
+                160,
+                80,
+            )?;
+            assert_eq!(actual, expected, "page at {time}");
+            assert!(actual.as_chunks::<4>().0.iter().any(|pixel| pixel[0] > 0));
+        }
+        Ok(())
     }
 
     #[test]
@@ -704,7 +1039,7 @@ mod tests {
             100,
             SubtitleStyle::default(),
         );
-        let layout = renderer.layout_for(0, 1920);
+        let layout = renderer.layout_for(0, 1920, 1080);
         let line = &layout.lines[0];
         let mut prefix = String::new();
         for (index, word) in line.words.iter().enumerate() {
@@ -761,7 +1096,11 @@ mod tests {
                 128,
             )?);
         }
-        assert!(images[0].chunks_exact(4).any(|pixel| pixel[0] != 0));
+        assert!(images[0]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[0] != 0));
         assert_eq!(images[0], images[1]);
         Ok(())
     }

@@ -247,6 +247,30 @@ impl TextOverlay {
         x
     }
 
+    /// Actual bitmap extents relative to the pen origin, including bearings
+    /// and accents. Subtitle validation uses these to reject clipped glyphs.
+    #[cfg(feature = "subtitles")]
+    pub(crate) fn ink_bounds(&self, text: &str) -> Option<[i64; 4]> {
+        let mut bounds: Option<[i64; 4]> = None;
+        self.visit_glyphs(text, 0, 0, |[x, y], glyph| {
+            let glyph_bounds = [
+                i64::from(x),
+                i64::from(y),
+                i64::from(x) + glyph.metrics.width as i64,
+                i64::from(y) + glyph.metrics.height as i64,
+            ];
+            if let Some(bounds) = &mut bounds {
+                bounds[0] = bounds[0].min(glyph_bounds[0]);
+                bounds[1] = bounds[1].min(glyph_bounds[1]);
+                bounds[2] = bounds[2].max(glyph_bounds[2]);
+                bounds[3] = bounds[3].max(glyph_bounds[3]);
+            } else {
+                bounds = Some(glyph_bounds);
+            }
+        });
+        bounds
+    }
+
     fn rasterize_with_fallback(&self, ch: char) -> RasterizedGlyph {
         // Outlines, highlights, measurement and subsequent frames all share
         // the same immutable coverage bytes for this font and size.
