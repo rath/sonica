@@ -10,10 +10,19 @@ use super::frame::{self, TEXTURE_FORMAT};
 /// matching entry here (enforced by `effect_registry_matches_shaders`).
 pub const EFFECTS: &[(&str, &str)] = &[
     ("bloom", "Soft glow bleeding out of bright areas"),
-    ("crt_scanlines", "Horizontal scanlines with slight screen curvature"),
-    ("chromatic_aberration", "RGB channel split, strongest near the edges"),
+    (
+        "crt_scanlines",
+        "Horizontal scanlines with slight screen curvature",
+    ),
+    (
+        "chromatic_aberration",
+        "RGB channel split, strongest near the edges",
+    ),
     ("vignette", "Darkens the corners to draw the eye inward"),
-    ("film_grain", "Animated sensor noise (warning: inflates file size)"),
+    (
+        "film_grain",
+        "Animated sensor noise (warning: inflates file size)",
+    ),
     ("color_grading", "Cinematic contrast and colour tint"),
 ];
 
@@ -151,11 +160,18 @@ impl PostProcessChain {
                 format,
             )?);
         }
-        Ok(Self { passes, output_format })
+        Ok(Self {
+            passes,
+            output_format,
+        })
     }
 
     pub fn template_format(&self) -> wgpu::TextureFormat {
-        if self.passes.is_empty() { self.output_format } else { TEXTURE_FORMAT }
+        if self.passes.is_empty() {
+            self.output_format
+        } else {
+            TEXTURE_FORMAT
+        }
     }
 
     pub fn template_target<'a>(&'a self, output: &'a wgpu::TextureView) -> &'a wgpu::TextureView {
@@ -177,14 +193,24 @@ impl PostProcessChain {
     ) {
         for (index, pass) in self.passes.iter().enumerate() {
             let uniforms = PostProcessUniforms {
-                resolution: [output.texture().width() as f32, output.texture().height() as f32],
+                resolution: [
+                    output.texture().width() as f32,
+                    output.texture().height() as f32,
+                ],
                 time,
                 intensity: pass.strength,
             };
             queue.write_buffer(&pass.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-            let destination = self.passes.get(index + 1).map_or(output, |next| &next.source);
+            let destination = self
+                .passes
+                .get(index + 1)
+                .map_or(output, |next| &next.source);
             frame::draw_fullscreen(
-                encoder, &pass.name, destination, &pass.pipeline, &pass.bind_group,
+                encoder,
+                &pass.name,
+                destination,
+                &pass.pipeline,
+                &pass.bind_group,
             );
         }
     }
@@ -215,43 +241,47 @@ impl PostProcessPass {
                     ..Default::default()
                 });
 
-                let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("pp_bind_group_layout"),
-                    entries: &[
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 0,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Uniform,
-                                has_dynamic_offset: false,
-                                min_binding_size: None,
+                let bind_group_layout =
+                    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some("pp_bind_group_layout"),
+                        entries: &[
+                            wgpu::BindGroupLayoutEntry {
+                                binding: 0,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Buffer {
+                                    ty: wgpu::BufferBindingType::Uniform,
+                                    has_dynamic_offset: false,
+                                    min_binding_size: None,
+                                },
+                                count: None,
                             },
-                            count: None,
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 1,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Texture {
-                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                                view_dimension: wgpu::TextureViewDimension::D2,
-                                multisampled: false,
+                            wgpu::BindGroupLayoutEntry {
+                                binding: 1,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Texture {
+                                    sample_type: wgpu::TextureSampleType::Float {
+                                        filterable: true,
+                                    },
+                                    view_dimension: wgpu::TextureViewDimension::D2,
+                                    multisampled: false,
+                                },
+                                count: None,
                             },
-                            count: None,
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 2,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                            count: None,
-                        },
-                    ],
-                });
+                            wgpu::BindGroupLayoutEntry {
+                                binding: 2,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                                count: None,
+                            },
+                        ],
+                    });
 
-                let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("pp_pipeline_layout"),
-                    bind_group_layouts: &[Some(&bind_group_layout)],
-                    immediate_size: 0,
-                });
+                let pipeline_layout =
+                    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("pp_pipeline_layout"),
+                        bind_group_layouts: &[Some(&bind_group_layout)],
+                        immediate_size: 0,
+                    });
 
                 let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("pp_render_pipeline"),
@@ -348,10 +378,7 @@ fn expand_effects(effects: &[String]) -> Result<Vec<EffectSpec>, anyhow::Error> 
                     strength,
                 }));
             }
-            _ => result.push(EffectSpec {
-                name,
-                strength,
-            }),
+            _ => result.push(EffectSpec { name, strength }),
         }
     }
     Ok(result)
@@ -387,7 +414,8 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
 "#;
 
     let fragment = match name {
-        "bloom" => r#"
+        "bloom" => {
+            r#"
 fn luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
@@ -423,8 +451,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     color += bloom_color * 0.4 * pp.intensity;
     return vec4<f32>(color, 1.0);
 }
-"#,
-        "chromatic_aberration" => r#"
+"#
+        }
+        "chromatic_aberration" => {
+            r#"
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let center = vec2<f32>(0.5, 0.5);
@@ -438,8 +468,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     return vec4<f32>(r, g, b, 1.0);
 }
-"#,
-        "vignette" => r#"
+"#
+        }
+        "vignette" => {
+            r#"
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var color = textureSample(input_tex, input_sampler, in.uv).rgb;
@@ -451,8 +483,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     return vec4<f32>(color, 1.0);
 }
-"#,
-        "film_grain" => r#"
+"#
+        }
+        "film_grain" => {
+            r#"
 fn hash(p: vec2<f32>) -> f32 {
     var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
     p3 += dot(p3, vec3<f32>(p3.y + 33.33, p3.z + 33.33, p3.x + 33.33));
@@ -469,8 +503,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     return vec4<f32>(color, 1.0);
 }
-"#,
-        "crt_scanlines" => r#"
+"#
+        }
+        "crt_scanlines" => {
+            r#"
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Barrel distortion
@@ -498,15 +534,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Phosphor dot pattern
     let pixel_pos = distorted_uv * pp.resolution;
     let dot = sin(pixel_pos.x * 3.14159 * 1.0) * 0.5 + 0.5;
-    color *= 0.95 + 0.05 * dot;
+    color *= 1.0 - 0.05 * pp.intensity * (1.0 - dot);
 
     return vec4<f32>(color, 1.0);
 }
-"#,
-        "color_grading" => r#"
+"#
+        }
+        "color_grading" => {
+            r#"
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    var color = textureSample(input_tex, input_sampler, in.uv).rgb;
+    let original = textureSample(input_tex, input_sampler, in.uv).rgb;
+    var color = original;
 
     // Contrast boost
     let contrast = 1.15;
@@ -522,11 +561,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     color = mix(vec3<f32>(gray), color, saturation);
 
     // Clamp
-    color = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
+    color = clamp(mix(original, color, pp.intensity), vec3<f32>(0.0), vec3<f32>(1.0));
 
     return vec4<f32>(color, 1.0);
 }
-"#,
+"#
+        }
         _ => return None,
     };
 
@@ -598,8 +638,8 @@ mod tests {
     #[test]
     fn effect_shaders_pass_strict_wgsl_validation() {
         let validate = |shader: &str| {
-            let module = naga::front::wgsl::parse_str(shader)
-                .expect("WGSL parsed without syntax errors");
+            let module =
+                naga::front::wgsl::parse_str(shader).expect("WGSL parsed without syntax errors");
             naga::valid::Validator::new(
                 naga::valid::ValidationFlags::all(),
                 naga::valid::Capabilities::default(),
@@ -631,14 +671,133 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 }
 "#;
         let shader = format!("{}{}", common_vertex_header(), fragment);
-        let module =
-            naga::front::wgsl::parse_str(&shader).expect("WGSL parse");
+        let module = naga::front::wgsl::parse_str(&shader).expect("WGSL parse");
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::default(),
         )
         .validate(&module)
         .expect("valid WGSL");
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter"]
+    fn effect_strength_controls_rendered_pixels() -> Result<()> {
+        use crate::render::gpu::GpuContext;
+        use wgpu::util::DeviceExt;
+
+        let GpuContext { device, queue } = GpuContext::new(None)?;
+        let original: Vec<u8> = (0..256u32)
+            .flat_map(|i| {
+                [
+                    (40 + i % 160) as u8,
+                    (90 + i % 100) as u8,
+                    (120 + i % 120) as u8,
+                    255,
+                ]
+            })
+            .collect();
+        let source = device
+            .create_texture_with_data(
+                &queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("effect_test_source"),
+                    size: wgpu::Extent3d {
+                        width: 64,
+                        height: 4,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: TEXTURE_FORMAT,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                Default::default(),
+                &original,
+            )
+            .create_view(&Default::default());
+
+        let render = |name: &str, strength: f32| -> Result<Vec<u8>> {
+            let pass = PostProcessPass::new(
+                &device,
+                &get_effect_shader(name).unwrap(),
+                name,
+                strength,
+                &source,
+                TEXTURE_FORMAT,
+            )?;
+            queue.write_buffer(
+                &pass.uniform_buffer,
+                0,
+                bytemuck::bytes_of(&PostProcessUniforms {
+                    resolution: [64.0, 4.0],
+                    time: 1.0,
+                    intensity: strength,
+                }),
+            );
+            let output = frame::target(&device, 64, 4);
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("effect_test_readback"),
+                size: 1024,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut commands = device.create_command_encoder(&Default::default());
+            frame::draw_fullscreen(
+                &mut commands,
+                name,
+                &output,
+                &pass.pipeline,
+                &pass.bind_group,
+            );
+            commands.copy_texture_to_buffer(
+                output.texture().as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: None,
+                    },
+                },
+                output.texture().size(),
+            );
+            let submission = queue.submit([commands.finish()]);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            readback
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    let _ = sender.send(result);
+                });
+            device.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(std::time::Duration::from_secs(10)),
+            })?;
+            receiver.recv()??;
+            let pixels = readback.slice(..).get_mapped_range()?.to_vec();
+            readback.unmap();
+            Ok(pixels)
+        };
+
+        for (name, _) in EFFECTS {
+            let zero = render(name, 0.0)?;
+            assert!(
+                zero.iter()
+                    .zip(&original)
+                    .all(|(actual, expected)| actual.abs_diff(*expected) <= 1),
+                "{name}: strength zero changed source pixels"
+            );
+        }
+        for name in ["color_grading", "crt_scanlines"] {
+            let zero = render(name, 0.0)?;
+            let normal = render(name, 1.0)?;
+            let strong = render(name, 10.0)?;
+            assert_ne!(normal, zero, "{name}: normal strength is ineffective");
+            assert_ne!(strong, normal, "{name}: strength is ignored");
+        }
+        Ok(())
     }
 
     /// The header shared by all effect shaders, surfaced separately so the
