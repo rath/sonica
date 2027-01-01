@@ -331,7 +331,10 @@ fn main() -> Result<()> {
             break_gap: cli.subtitle_gap,
             min_duration: cli.subtitle_min_duration,
         };
-        let cues = subtitle::cue::group_words(words, cli.subtitle_max_chars, cue_timing);
+        let cues = subtitle::cue::group_words(
+            words, cli.subtitle_max_chars, cue_timing,
+            audio_data.samples.len() as f32 / audio_data.sample_rate as f32,
+        );
         log::info!("Grouped into {} subtitle cues:", cues.len());
         for (i, c) in cues.iter().enumerate() {
             log::info!("  [{:3}] {:.2}s - {:.2}s  {:?}", i, c.start_time, c.end_time, c.text);

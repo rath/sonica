@@ -34,7 +34,12 @@ impl Default for CueTiming {
 
 /// Group word-level segments into subtitle cues based on timing gaps,
 /// punctuation boundaries, and maximum character count.
-pub fn group_words(words: Vec<TimedWord>, max_chars: usize, timing: CueTiming) -> Vec<SubtitleCue> {
+pub fn group_words(
+    words: Vec<TimedWord>,
+    max_chars: usize,
+    timing: CueTiming,
+    audio_duration: f32,
+) -> Vec<SubtitleCue> {
     if words.is_empty() {
         return Vec::new();
     }
@@ -92,7 +97,7 @@ pub fn group_words(words: Vec<TimedWord>, max_chars: usize, timing: CueTiming) -
     }
 
     // Merge short cues (<800ms) with the next cue
-    merge_short_cues(&mut cues, timing);
+    merge_short_cues(&mut cues, timing, audio_duration);
 
     cues
 }
@@ -107,23 +112,29 @@ fn ends_with_sentence_punct(text: &str) -> bool {
         || trimmed.ends_with('！')
 }
 
-fn merge_short_cues(cues: &mut Vec<SubtitleCue>, timing: CueTiming) {
+fn merge_short_cues(cues: &mut Vec<SubtitleCue>, timing: CueTiming, audio_duration: f32) {
     let mut i = 0;
-    while i + 1 < cues.len() {
+    while i < cues.len() {
         let duration = cues[i].end_time - cues[i].start_time;
         if duration >= timing.min_duration {
             i += 1;
             continue;
         }
 
-        let next_start = cues[i + 1].start_time;
+        let extended = (cues[i].start_time + timing.min_duration)
+            .min(audio_duration)
+            .max(cues[i].end_time);
+        let Some(next) = cues.get(i + 1) else {
+            cues[i].end_time = extended;
+            break;
+        };
+        let next_start = next.start_time;
         let absorbed_gap = next_start - cues[i].end_time;
         if absorbed_gap > timing.break_gap {
             // The next cue is conversationally distant: absorbing it would
             // display one long cue across the silence and reveal its text
             // seconds early. Extend this short cue instead, without running
             // into the next cue's start.
-            let extended = (cues[i].start_time + timing.min_duration).max(cues[i].end_time);
             cues[i].end_time = extended.min(next_start).max(cues[i].end_time);
             i += 1;
         } else {
@@ -141,6 +152,27 @@ fn merge_short_cues(cues: &mut Vec<SubtitleCue>, timing: CueTiming) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn group_words(words: Vec<TimedWord>, max_chars: usize, timing: CueTiming) -> Vec<SubtitleCue> {
+        super::group_words(words, max_chars, timing, 60.0)
+    }
+
+    #[test]
+    fn extends_single_and_final_short_cues_within_the_audio() {
+        let single = super::group_words(vec![word("Hi", 1.0, 1.2)], 42, CueTiming::default(), 2.0);
+        assert!((single[0].end_time - 1.8).abs() < 1e-6);
+
+        let final_cue = super::group_words(
+            vec![word("Earlier.", 0.0, 1.0), word("Bye", 3.0, 3.2)],
+            42,
+            CueTiming::default(),
+            3.5,
+        );
+        assert_eq!(final_cue.len(), 2);
+        assert_eq!(final_cue[1].end_time, 3.5);
+        // Extending the display interval must not fabricate spoken time.
+        assert_eq!(final_cue[1].words[0].end_time, 3.2);
+    }
 
     fn word(text: &str, start: f32, end: f32) -> TimedWord {
         TimedWord {
@@ -206,10 +238,7 @@ mod tests {
 
     #[test]
     fn groups_by_punctuation() {
-        let words = vec![
-            word("Hello.", 0.0, 1.5),
-            word("World", 1.5, 3.0),
-        ];
+        let words = vec![word("Hello.", 0.0, 1.5), word("World", 1.5, 3.0)];
         let cues = group_words(words, 100, CueTiming::default());
         assert_eq!(cues.len(), 2);
         assert_eq!(cues[0].text, "Hello.");
@@ -253,10 +282,7 @@ mod tests {
     fn merges_short_cues_that_are_adjacent() {
         // Punctuation breaks "Yes." into its own (too short) cue, so the
         // merge path must absorb the adjacent continuation.
-        let words = vec![
-            word("Yes.", 0.0, 0.4),
-            word("really", 0.6, 1.0),
-        ];
+        let words = vec![word("Yes.", 0.0, 0.4), word("really", 0.6, 1.0)];
         let cues = group_words(words, 100, CueTiming::default());
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].text, "Yes. really");
@@ -275,17 +301,18 @@ mod tests {
         assert_eq!(cues.len(), 2);
         assert_eq!(cues[0].text, "Okay.");
         // Extended to min_duration, never into the next sentence's slot.
-        assert!((cues[0].end_time - 0.8).abs() < 1e-4, "end={}", cues[0].end_time);
+        assert!(
+            (cues[0].end_time - 0.8).abs() < 1e-4,
+            "end={}",
+            cues[0].end_time
+        );
         assert!(cues[0].end_time <= cues[1].start_time);
         assert_eq!(cues[1].text, "Later sentence");
     }
 
     #[test]
     fn extended_short_cue_never_overlaps_an_immediate_next_cue() {
-        let words = vec![
-            word("Okay.", 0.0, 0.4),
-            word("Next", 0.6, 1.6),
-        ];
+        let words = vec![word("Okay.", 0.0, 0.4), word("Next", 0.6, 1.6)];
 
         let cues = group_words(words, 100, CueTiming::default());
 
@@ -297,11 +324,11 @@ mod tests {
     #[test]
     fn custom_thresholds_are_honored() {
         // break_gap raised so the 0.6s gap no longer breaks the cue.
-        let timing = CueTiming { break_gap: 1.0, min_duration: 0.8 };
-        let words = vec![
-            word("Hi", 0.0, 0.5),
-            word("again", 1.1, 1.5),
-        ];
+        let timing = CueTiming {
+            break_gap: 1.0,
+            min_duration: 0.8,
+        };
+        let words = vec![word("Hi", 0.0, 0.5), word("again", 1.1, 1.5)];
         let cues = group_words(words, 100, timing);
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].text, "Hi again");
