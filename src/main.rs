@@ -769,7 +769,7 @@ fn main() -> Result<()> {
                 &slot.bind_group,
             );
             slot.postprocess
-                .run(commands, &gpu.queue, frame.time, output);
+                .run_with_scene(commands, &gpu.queue, &uniforms, &scene, output);
             if let Some(pass) = &mut overlay_pass {
                 labels.compose(&mut batch, frame.time);
                 pass.draw(&gpu.device, &gpu.queue, commands, overlay, &mut batch)?;
