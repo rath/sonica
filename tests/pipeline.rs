@@ -296,6 +296,146 @@ fn template_switches_preserve_default_effects_and_explicit_overrides() -> Result
     Ok(())
 }
 
+#[test]
+#[ignore = "requires a GPU, FFmpeg with libx264rgb and ffprobe"]
+fn seeded_ink_pipeline_preserves_motion_and_explicit_art_direction() -> Result<()> {
+    const WIDTH: usize = 96;
+    const HEIGHT: usize = 64;
+    const FPS: usize = 10;
+    const FRAME_SIZE: usize = WIDTH * HEIGHT * 3;
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("config.toml"),
+        "effects = ['vignette']\n[visuals]\nseed = 23\npalette = 'dusk'\n",
+    )?;
+    run(Command::new("ffmpeg").current_dir(dir.path()).args([
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=330:sample_rate=48000:duration=1",
+        "audio.wav",
+    ]))?;
+
+    let render = |name: &str, seed: Option<u32>, palette: &str, effects: &str| -> Result<Vec<u8>> {
+        let output = format!("{name}.mp4");
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_sonica"));
+        cli.current_dir(dir.path()).args([
+            "audio.wav",
+            "--config",
+            "config.toml",
+            "-t",
+            "ink_flow",
+            "-o",
+            &output,
+            "--width",
+            &WIDTH.to_string(),
+            "--height",
+            &HEIGHT.to_string(),
+            "--fps",
+            &FPS.to_string(),
+            "--palette",
+            palette,
+            "--effects",
+            effects,
+            // RGB lossless encoding avoids chroma subsampling, video-range
+            // conversions and quantization thresholds in pixel assertions.
+            "--codec",
+            "libx264rgb",
+            "--pix-fmt",
+            "rgb24",
+            "--crf",
+            "0",
+        ]);
+        if let Some(seed) = seed {
+            cli.args(["--seed", &seed.to_string()]);
+        }
+        run(&mut cli)?;
+        let pixels = run(Command::new("ffmpeg").current_dir(dir.path()).args([
+            "-v",
+            "error",
+            "-i",
+            &output,
+            "-map",
+            "0:v:0",
+            "-fps_mode",
+            "passthrough",
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ]))?;
+        ensure!(
+            pixels.len() == FPS * FRAME_SIZE,
+            "{name}: wrong video frame count"
+        );
+        Ok(pixels)
+    };
+
+    let first = render("seed7", Some(7), "ivory", "none")?;
+    let repeated = render("seed7-repeat", Some(7), "ivory", "none")?;
+    ensure!(
+        first == repeated,
+        "The same seed did not reproduce the ink frames"
+    );
+    let configured_seed = render("configured-seed23", None, "ivory", "none")?;
+    let first_last = &first[first.len() - FRAME_SIZE..];
+    let configured_last = &configured_seed[configured_seed.len() - FRAME_SIZE..];
+    let changed_samples =
+        |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+    ensure!(
+        changed_samples(first_last, configured_last) > FRAME_SIZE / 100,
+        "Explicit --seed 7 did not override configured seed 23"
+    );
+    ensure!(
+        changed_samples(&first[..FRAME_SIZE], first_last) > FRAME_SIZE / 100,
+        "Ink state did not evolve across the video"
+    );
+
+    let black_palette = "#000000,#000000,#000000";
+    let unmapped = render("black-unmapped", Some(7), black_palette, "none")?;
+    ensure!(
+        unmapped.iter().any(|value| *value > 0),
+        "Expected visible paper texture before palette mapping"
+    );
+    let mapped = render("black-mapped", Some(7), black_palette, "palette_map")?;
+    ensure!(
+        mapped.iter().all(|value| *value == 0),
+        "The custom palette or explicit palette_map override was not applied"
+    );
+
+    // Exercise the complete modern effect chain through the CLI and encoder,
+    // including history allocation and the frame-audio uniform plumbing.
+    let processed = render(
+        "modern-effects",
+        Some(7),
+        "ivory",
+        "palette_map,soft_refraction:0.4,surface_relief:0.3,temporal_trails:0.4,soft_diffusion:0.3,print_texture:0.3",
+    )?;
+    ensure!(
+        changed_samples(first_last, &processed[processed.len() - FRAME_SIZE..]) > FRAME_SIZE / 100,
+        "The modern effect chain did not change the rendered image"
+    );
+    let probe = run(Command::new("ffprobe").current_dir(dir.path()).args([
+        "-v",
+        "error",
+        "-show_entries",
+        "stream=codec_type,nb_frames,width,height",
+        "-of",
+        "json",
+        "modern-effects.mp4",
+    ]))?;
+    let probe: Value = serde_json::from_slice(&probe)?;
+    assert_eq!(probe["streams"][0]["codec_type"], "video");
+    assert_eq!(probe["streams"][0]["nb_frames"], FPS.to_string());
+    assert_eq!(probe["streams"][0]["width"], WIDTH);
+    assert_eq!(probe["streams"][0]["height"], HEIGHT);
+    assert_eq!(probe["streams"][1]["codec_type"], "audio");
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires Metal, AVFoundation H.264/HEVC, FFmpeg and ffprobe"]
