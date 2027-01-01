@@ -10,9 +10,18 @@ pub struct Config {
     #[serde(default)]
     pub audio: AudioConfig,
     #[serde(default)]
+    pub visuals: VisualConfig,
+    #[serde(default)]
     pub effects: Vec<String>,
     #[serde(default)]
     pub subtitle: SubtitleConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VisualConfig {
+    pub palette: Option<String>,
+    pub seed: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -1,0 +1,257 @@
+//! Art direction and slow musical motion, independent of the legacy shader ABI.
+use anyhow::{Context, Result};
+use bytemuck::{Pod, Zeroable};
+
+use crate::audio::features::SmoothedFrame;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct SceneUniforms {
+    /// Linear RGB; w carries a reproducible, exactly representable seed.
+    pub background: [f32; 4],
+    pub foreground: [f32; 4],
+    pub accent: [f32; 4],
+    /// Slow energy, integrated motion time, section progress, beat count.
+    pub motion: [f32; 4],
+}
+
+impl Default for SceneUniforms {
+    fn default() -> Self {
+        Palette::parse("ivory").unwrap().uniforms(7, [0.0; 4])
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Palette {
+    colors: [[f32; 3]; 3],
+}
+
+impl Palette {
+    pub fn parse(spec: &str) -> Result<Self> {
+        let colors = match spec {
+            "ivory" => ["#F3EFE6", "#192A3A", "#365BD8"],
+            "dusk" => ["#141824", "#DAE4EE", "#E8A19A"],
+            "ember" => ["#F1E5D5", "#33282A", "#D94F30"],
+            "lagoon" => ["#E9F1EC", "#183D42", "#328C8A"],
+            "mono" => ["#F2F1ED", "#202124", "#757575"],
+            custom => {
+                let parts: Vec<_> = custom.split(',').map(str::trim).collect();
+                anyhow::ensure!(parts.len() == 3,
+                    "Unknown palette '{spec}'. Use ivory, dusk, ember, lagoon, mono, or three #RRGGBB colors (background,foreground,accent)");
+                [parts[0], parts[1], parts[2]]
+            }
+        };
+        Ok(Self {
+            colors: [
+                parse_color(colors[0])?,
+                parse_color(colors[1])?,
+                parse_color(colors[2])?,
+            ],
+        })
+    }
+
+    pub fn uniforms(self, seed: u32, motion: [f32; 4]) -> SceneUniforms {
+        let rgba = |i: usize| [self.colors[i][0], self.colors[i][1], self.colors[i][2], 1.0];
+        let mut background = rgba(0);
+        // Integer arithmetic mixes all 32 seed bits before conversion to f32.
+        let mixed = seed.wrapping_mul(0x9e3779b9) ^ seed.rotate_left(13);
+        background[3] = (mixed & 0x00ff_ffff) as f32;
+        SceneUniforms {
+            background,
+            foreground: rgba(1),
+            accent: rgba(2),
+            motion,
+        }
+    }
+}
+
+fn parse_color(value: &str) -> Result<[f32; 3]> {
+    let hex = value.strip_prefix('#').unwrap_or(value);
+    anyhow::ensure!(
+        hex.len() == 6 && hex.bytes().all(|c| c.is_ascii_hexdigit()),
+        "Invalid palette color '{value}': expected #RRGGBB"
+    );
+    let rgb = u32::from_str_radix(hex, 16).context("Invalid palette color")?;
+    let linear = |shift: u32| {
+        let c = ((rgb >> shift) & 255u32) as f32 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    Ok([linear(16), linear(8), linear(0)])
+}
+
+/// Offline analysis adds a slower timescale without changing audio features.
+/// Sections are energy-change heuristics, not semantic verse/chorus labels.
+pub struct VisualTimeline {
+    motion: Vec<[f32; 4]>,
+    novelty: Vec<f32>,
+}
+
+impl VisualTimeline {
+    pub fn new(frames: &[SmoothedFrame], fps: u32) -> Self {
+        let n = frames.len();
+        if n == 0 {
+            return Self {
+                motion: Vec::new(),
+                novelty: Vec::new(),
+            };
+        }
+        let dt = 1.0 / fps.max(1) as f64;
+        let alpha = (1.0 - (-dt / 1.5).exp()) as f32;
+        let mut motion = vec![[0.0; 4]; n];
+        let mut energy = frames[0].rms;
+        for (value, frame) in motion.iter_mut().zip(frames) {
+            energy += alpha * (frame.rms - energy);
+            value[0] = energy;
+        }
+        energy = frames[n - 1].rms;
+        for (value, frame) in motion.iter_mut().zip(frames).rev() {
+            energy += alpha * (frame.rms - energy);
+            value[0] = 0.5 * (value[0] + energy);
+        }
+
+        let radius = (fps as usize / 2).max(1);
+        let mut novelty = vec![0.0; n];
+        for (i, value) in novelty.iter_mut().enumerate() {
+            let before = motion[i.saturating_sub(radius)][0];
+            let after = motion[(i + radius).min(n - 1)][0];
+            *value = (after - before).abs()
+                + frames[i].spectral_flux * 0.15
+                + f32::from(frames[i].is_beat) * 0.025;
+        }
+        let mut integrated = 0.0;
+        let mut beats = 0u32;
+        for (value, frame) in motion.iter_mut().zip(frames) {
+            if frame.is_beat {
+                beats += 1;
+            }
+            value[1] = integrated as f32;
+            value[3] = beats as f32;
+            integrated += dt * (0.12 + f64::from(value[0]) * 0.88);
+        }
+        let mut timeline = Self { motion, novelty };
+        let section_count = (n as f64 / (12.0 * f64::from(fps.max(1)))).ceil() as usize;
+        let boundaries = timeline.boundaries(section_count.max(1), fps);
+        for pair in boundaries.windows(2) {
+            let length = (pair[1] - pair[0]).max(1) as f32;
+            for i in pair[0]..pair[1] {
+                timeline.motion[i][2] = (i - pair[0]) as f32 / length;
+            }
+        }
+        timeline
+    }
+
+    pub fn motion(&self, frame: usize) -> [f32; 4] {
+        self.motion[frame]
+    }
+
+    /// Keep all slots represented; snap near equal divisions to stronger
+    /// changes only when the audio supplies evidence. Silence stays even.
+    pub fn boundaries(&self, count: usize, fps: u32) -> Vec<usize> {
+        let n = self.motion.len();
+        if n == 0 {
+            return vec![0];
+        }
+        let count = count.max(1).min(n);
+        let radius = (n / count / 5).min(fps as usize * 2);
+        let mut ends = vec![0];
+        for slot in 1..count {
+            let target = slot * n / count;
+            let lo = target.saturating_sub(radius).max(ends[slot - 1] + 1);
+            let hi = (target + radius).min(n - (count - slot));
+            let mut best = target.clamp(lo, hi);
+            let mut score = self.novelty[best];
+            for i in lo..=hi {
+                let penalty = i.abs_diff(target) as f32 / radius.max(1) as f32 * 0.04;
+                let candidate = self.novelty[i] - penalty;
+                if candidate > score + 0.005 {
+                    best = i;
+                    score = candidate;
+                }
+            }
+            ends.push(best);
+        }
+        ends.push(n);
+        ends
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frames(n: usize, fps: u32, level: f32) -> Vec<SmoothedFrame> {
+        (0..n)
+            .map(|i| SmoothedFrame {
+                fft_bins: vec![],
+                bass: level,
+                mid: level,
+                high: level,
+                rms: level,
+                spectral_centroid: 0.0,
+                spectral_flux: 0.0,
+                beat_intensity: 0.0,
+                beat_phase: 0.0,
+                is_beat: false,
+                waveform: vec![],
+                time: i as f32 / fps as f32,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn palettes_validate_and_decode_srgb() {
+        for name in ["ivory", "dusk", "ember", "lagoon", "mono"] {
+            Palette::parse(name).unwrap();
+        }
+        let p = Palette::parse("#808080,000000,FFFFFF")
+            .unwrap()
+            .uniforms(7, [0.0; 4]);
+        assert!((p.background[0] - 0.21586).abs() < 0.00001);
+        assert_eq!(p.foreground[..3], [0.0; 3]);
+        assert_eq!(p.accent[..3], [1.0; 3]);
+        for bad in [
+            "unknown",
+            "#fff,#000,#abc",
+            "NaN,0,1",
+            "#000000,#ffffff",
+            "ffffff,zzzzzz,ffffff",
+        ] {
+            assert!(Palette::parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(std::mem::size_of::<SceneUniforms>(), 64);
+    }
+
+    #[test]
+    fn motion_integrates_in_seconds_and_silence_preserves_even_slots() {
+        let a = VisualTimeline::new(&frames(601, 60, 0.5), 60);
+        let b = VisualTimeline::new(&frames(301, 30, 0.5), 30);
+        assert!((a.motion(600)[1] - b.motion(300)[1]).abs() < 0.0001);
+        let silence = VisualTimeline::new(&frames(30, 10, 0.0), 10);
+        assert_eq!(
+            silence.boundaries(15, 10),
+            (0..=15).map(|i| i * 2).collect::<Vec<_>>()
+        );
+        assert_eq!(silence.boundaries(100, 10).len(), 31);
+        assert!(silence
+            .motion
+            .iter()
+            .flatten()
+            .all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn changes_attract_boundaries_without_empty_slots() {
+        let mut input = frames(240, 10, 0.2);
+        input[125].spectral_flux = 1.0;
+        input[125].is_beat = true;
+        let timeline = VisualTimeline::new(&input, 10);
+        assert_eq!(timeline.boundaries(2, 10), vec![0, 125, 240]);
+        assert_eq!(timeline.motion(124)[3], 0.0);
+        assert_eq!(timeline.motion(125)[3], 1.0);
+        assert_eq!(VisualTimeline::new(&[], 30).boundaries(4, 30), vec![0]);
+    }
+}

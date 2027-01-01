@@ -156,6 +156,10 @@ fn load_template_embedded(name: &str) -> Result<LoadedTemplate> {
 }
 
 fn validate_shader_support(manifest: &TemplateManifest) -> Result<()> {
+    if let Some(palette) = &manifest.palette {
+        crate::render::scene::Palette::parse(palette)
+            .with_context(|| format!("Invalid palette in template '{}'", manifest.name))?;
+    }
     anyhow::ensure!(
         manifest.shaders.compute.is_none(),
         "Template '{}' declares a compute shader, but compute dispatch is not supported",
@@ -395,6 +399,8 @@ mod tests {
             },
             default_effects: vec![],
             fft_history: false,
+            scene: false,
+            palette: None,
             parameters: parameters
                 .into_iter()
                 .map(|(name, kind, default)| {

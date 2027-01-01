@@ -69,6 +69,12 @@ pub struct RenderPipeline {
     pub bind_group_layout: wgpu::BindGroupLayout,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct TemplateInputs {
+    pub fft_history: bool,
+    pub scene: bool,
+}
+
 impl RenderPipeline {
     pub fn new(
         device: &wgpu::Device,
@@ -83,6 +89,23 @@ impl RenderPipeline {
         shader_source: &str,
         texture_format: wgpu::TextureFormat,
         fft_history: bool,
+    ) -> Result<Self> {
+        Self::new_with_inputs(
+            device,
+            shader_source,
+            texture_format,
+            TemplateInputs {
+                fft_history,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn new_with_inputs(
+        device: &wgpu::Device,
+        shader_source: &str,
+        texture_format: wgpu::TextureFormat,
+        inputs: TemplateInputs,
     ) -> Result<Self> {
         let context = || {
             let head = shader_source
@@ -133,7 +156,7 @@ impl RenderPipeline {
                     count: None,
                 },
             ];
-            if fft_history {
+            if inputs.fft_history {
                 entries.push(wgpu::BindGroupLayoutEntry {
                     binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -141,6 +164,18 @@ impl RenderPipeline {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
+                    },
+                    count: None,
+                });
+            }
+            if inputs.scene {
+                entries.push(wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(64),
                     },
                     count: None,
                 });

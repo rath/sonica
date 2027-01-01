@@ -20,8 +20,9 @@ use render::fft_history::FftHistory;
 use render::frame::{self, TEXTURE_FORMAT};
 use render::gpu::GpuContext;
 use render::overlay::{OverlayBatch, OverlayRenderer};
-use render::pipeline::{FrameUniforms, RenderPipeline};
+use render::pipeline::{FrameUniforms, RenderPipeline, TemplateInputs};
 use render::postprocess::PostProcessChain;
+use render::scene::{Palette, SceneUniforms, VisualTimeline};
 use render::text::{load_font_from_url, TextOverlay};
 use templates::loader;
 
@@ -80,6 +81,14 @@ fn effects_long_help() -> String {
 }
 
 fn apply_config(cli: &mut Cli, matches: &ArgMatches, cfg: config::Config) {
+    if !from_command_line(matches, "palette") {
+        cli.palette = cfg.visuals.palette;
+    }
+    if !from_command_line(matches, "seed") {
+        if let Some(seed) = cfg.visuals.seed {
+            cli.seed = seed;
+        }
+    }
     // Config values apply only to flags the user did not pass explicitly;
     // comparing against hardcoded defaults would override an explicit
     // `--width 1920` whenever the config sets 1280.
@@ -180,6 +189,7 @@ struct TemplateSlot {
     postprocess: PostProcessChain,
     name: String,
     end_frame: usize,
+    palette: Palette,
 }
 
 fn main() -> Result<()> {
@@ -412,6 +422,7 @@ fn main() -> Result<()> {
     let sample_rate = audio_data.sample_rate;
     drop(audio_data);
     let total_frames = frames.len();
+    let timeline = VisualTimeline::new(&frames, cli.fps);
     anyhow::ensure!(total_frames > 0, "Audio produced no video frames");
     log::info!(
         "Total frames: {}, Duration: {:.1}s",
@@ -479,6 +490,12 @@ fn main() -> Result<()> {
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    let scene_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("scene_uniforms"),
+        size: std::mem::size_of::<SceneUniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
 
     let num_fft_bins = frames[0].fft_bins.len();
     let fft_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -503,7 +520,7 @@ fn main() -> Result<()> {
         .transpose()?;
 
     // Build per-template pipelines and bind groups, assigning frame ranges.
-    let frames_per_template = total_frames / num_templates;
+    let boundaries = timeline.boundaries(num_templates, cli.fps);
     let mut slots: Vec<TemplateSlot> = Vec::with_capacity(num_templates);
 
     for (i, tmpl) in templates.into_iter().enumerate() {
@@ -515,12 +532,15 @@ fn main() -> Result<()> {
         };
         let shader_src =
             loader::inject_params(&tmpl.fragment_shader, &tmpl.manifest, &param_overrides)?;
-        let pipeline = if tmpl.manifest.fft_history {
-            RenderPipeline::new_with_history(
+        let pipeline = if tmpl.manifest.fft_history || tmpl.manifest.scene {
+            RenderPipeline::new_with_inputs(
                 &gpu.device,
                 &shader_src,
                 postprocess.template_format(),
-                true,
+                TemplateInputs {
+                    fft_history: tmpl.manifest.fft_history,
+                    scene: tmpl.manifest.scene,
+                },
             )?
         } else {
             RenderPipeline::new(&gpu.device, &shader_src, postprocess.template_format())?
@@ -547,6 +567,12 @@ fn main() -> Result<()> {
                 ),
             });
         }
+        if tmpl.manifest.scene {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 5,
+                resource: scene_buffer.as_entire_binding(),
+            });
+        }
         let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("main_bind_group"),
             layout: &pipeline.bind_group_layout,
@@ -558,12 +584,14 @@ fn main() -> Result<()> {
             effects
         );
 
-        let start_frame = i * frames_per_template;
-        let end_frame = if i == num_templates - 1 {
-            total_frames
-        } else {
-            (i + 1) * frames_per_template
-        };
+        let start_frame = boundaries[i];
+        let end_frame = boundaries[i + 1];
+        let palette = Palette::parse(
+            cli.palette
+                .as_deref()
+                .or(tmpl.manifest.palette.as_deref())
+                .unwrap_or("ivory"),
+        )?;
 
         log::info!(
             "Template [{}]: {} (frames {}-{})",
@@ -579,6 +607,7 @@ fn main() -> Result<()> {
             postprocess,
             name: tmpl.manifest.display_name.clone(),
             end_frame,
+            palette,
         });
     }
 
@@ -705,7 +734,7 @@ fn main() -> Result<()> {
             current_slot_idx += 1;
             log::info!("Switching to template: {}", slots[current_slot_idx].name);
         }
-        let slot = &slots[current_slot_idx];
+        let slot = &mut slots[current_slot_idx];
 
         // Update uniforms
         let uniforms = build_uniforms(
@@ -719,6 +748,9 @@ fn main() -> Result<()> {
         );
         gpu.queue
             .write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        let scene = slot.palette.uniforms(cli.seed, timeline.motion(frame_idx));
+        gpu.queue
+            .write_buffer(&scene_buffer, 0, bytemuck::bytes_of(&scene));
         gpu.queue
             .write_buffer(&fft_buffer, 0, bytemuck::cast_slice(&frame.fft_bins));
         gpu.queue

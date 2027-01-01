@@ -3,6 +3,7 @@ pub mod gpu;
 pub mod overlay;
 pub mod pipeline;
 pub mod postprocess;
+pub mod scene;
 pub mod text;
 
 pub mod fft_history;

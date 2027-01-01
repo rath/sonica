@@ -81,6 +81,14 @@ pub struct Cli {
     )]
     pub params: Vec<String>,
 
+    /// Art palette: ivory, dusk, ember, lagoon, mono, or background,foreground,accent hex colors
+    #[arg(long, value_name = "PALETTE", help_heading = "Visuals")]
+    pub palette: Option<String>,
+
+    /// Reproducible seed for modern visual templates
+    #[arg(long, default_value_t = 7, help_heading = "Visuals")]
+    pub seed: u32,
+
     /// Video width in pixels
     #[arg(long, default_value_t = 1920, help_heading = "Visuals")]
     pub width: u32,
@@ -298,6 +306,9 @@ impl Cli {
 /// rejects crf values above 51. Called after the config merge so config-sourced
 /// values go through the same checks.
 pub fn validate(cli: &Cli) -> Result<()> {
+    if let Some(palette) = &cli.palette {
+        crate::render::scene::Palette::parse(palette)?;
+    }
     if cli.width == 0 || cli.height == 0 {
         anyhow::bail!(
             "--width/--height must be at least 1 pixel, got {}x{}",

@@ -14,6 +14,11 @@ pub struct TemplateManifest {
     /// Opt in to the bounded FFT history texture at group 0, binding 3.
     #[serde(default)]
     pub fft_history: bool,
+    /// Opt in to the palette and musical motion uniform at binding 5.
+    #[serde(default)]
+    pub scene: bool,
+    #[serde(default)]
+    pub palette: Option<String>,
     #[serde(default)]
     pub parameters: HashMap<String, ParamDef>,
     /// Catch-all for keys the schema does not know about. Handwritten
