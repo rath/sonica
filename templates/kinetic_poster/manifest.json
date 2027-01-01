@@ -1,7 +1,7 @@
 {
   "name": "kinetic_poster",
   "display_name": "Kinetic Poster",
-  "description": "Editorial typography with elastic audio-reactive title shapes and a shifting graphic composition",
+  "description": "Title lettering contracts on attacks and shifts across a moving band of color",
   "shaders": { "fragment": "main.wgsl" },
   "scene": true,
   "poster_text": true,

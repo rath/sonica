@@ -25,34 +25,80 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let paper = scene.background.rgb;
     let ink = scene.foreground.rgb;
     let accent = scene.accent.rgb;
-    let motion = PARAM_MOTION;
-    let energy = clamp(scene.motion.x, 0.0, 1.0);
-    let phrase = sin(scene.motion.z * MODERN_PI);
-    let pulse = clamp(u.beat_intensity, 0.0, 1.0);
-    let drift = scene.motion.y * 0.42 + hash21(vec2<f32>(4.7, 8.1)) * MODERN_TAU;
+    let strength = PARAM_MOTION * 0.5;
+    let impact = clamp(scene.rhythm.x, 0.0, 1.0);
+    let follow = clamp(scene.rhythm.y, 0.0, 1.0);
+    let bands = clamp(scene.dynamics.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
+    let seed_phase = hash21(vec2<f32>(4.7, 8.1)) * MODERN_TAU;
+    let travel = scene.rhythm.w * 0.85 + seed_phase;
+    let flow = scene.rhythm.z * 0.95 + seed_phase;
+    let aa = 1.0 / min(u.resolution.x, u.resolution.y);
     var color = paper;
 
-    // A restrained top rule and a moving accent tab establish the page grid.
-    let margin = 0.08;
-    let top_rule = poster_rect(uv, vec2<f32>(margin, 0.074), vec2<f32>(1.0 - margin, 0.076));
-    color = mix(color, ink, top_rule * 0.75);
-    let tab_width = 0.10 + 0.055 * energy * motion;
-    let tab_x = 0.5 - tab_width * 0.5 + 0.14 * sin(drift) * motion;
-    let tab = poster_rect(uv, vec2<f32>(tab_x, 0.058), vec2<f32>(tab_x + tab_width, 0.092));
-    color = mix(color, accent, tab);
+    // The page remains a stable frame of reference. A substantial moving
+    // register mark announces the same impact that contracts the typography.
+    let margin = 0.06;
+    let top_rule = poster_rect(uv, vec2<f32>(margin, 0.066), vec2<f32>(1.0 - margin, 0.068));
+    color = mix(color, ink, top_rule * 0.55);
+    let tab_width = 0.10 + strength * (0.13 * impact + 0.07 * bands.z);
+    let tab_x = 0.5 - tab_width * 0.5 + 0.24 * sin(travel * 0.65) * strength;
+    let tab = poster_rect(uv, vec2<f32>(tab_x, 0.047), vec2<f32>(tab_x + tab_width, 0.087));
+    color = mix(color, ink, tab);
 
-    // The mask rectangle mirrors poster.rs. A gentle baseline-dependent
-    // width/shear change makes the actual title elastic while retaining its
-    // readability. Transform the sampling coordinates, not a duplicate title.
-    let title_top = select(0.13, 0.12, portrait);
-    let title_height = select(0.44, 0.54, portrait);
-    var title_uv = (uv - vec2<f32>(margin, title_top)) / vec2<f32>(0.84, title_height);
-    let expansion = 1.0 + motion * (0.028 * pulse + 0.020 * sin(drift + title_uv.y * 1.8));
-    let shear = motion * 0.016 * sin(drift * 0.7) * (title_uv.y - 0.5);
-    title_uv.x = 0.5 + (title_uv.x - 0.5) / expansion + shear;
-    title_uv.y += motion * 0.010 * sin(drift + title_uv.x * 2.0) * (0.35 + u.spectral_flux);
+    // A broad sheet of colour sweeps under the real title. Its leading and
+    // trailing edges have a single coherent shear; this is a moving print
+    // layer, rather than a full-frame flash or an arbitrary lens distortion.
+    let panel_center = 0.43 + strength * (0.18 * sin(flow * 0.72) + 0.07 * impact);
+    let panel_height = 0.20 + strength * (0.10 * bands.x + 0.02 * follow);
+    let panel_shear = strength * (0.085 * sin(travel * 0.55) + 0.025 * (impact - follow));
+    let panel_uv = vec2<f32>(uv.x, uv.y - panel_shear * (uv.x - 0.5));
+    let panel = poster_rect(panel_uv,
+        vec2<f32>(margin, panel_center - panel_height * 0.5),
+        vec2<f32>(1.0 - margin, panel_center + panel_height * 0.5));
+    color = mix(color, accent, panel);
+
+    // Three folded print elements form a large lower counterweight. Fast band
+    // envelopes open their silhouettes; delayed follow-through tilts them back.
+    // All extrema, including motion=2 in portrait, remain within the page.
+    for (var i = 0u; i < 3u; i++) {
+        let index = f32(i);
+        let phase = travel + index * 1.45;
+        let center = vec2<f32>(
+            0.22 + index * 0.28 + 0.020 * sin(phase) * strength,
+            select(0.77, 0.825, portrait) + 0.014 * sin(phase + 0.6) * strength);
+        var p = (uv - center) * u.resolution / min(u.resolution.x, u.resolution.y);
+        let angle = -0.42 + index * 0.28
+            + strength * (0.55 * sin(phase * 0.80) + 0.28 * (impact - follow));
+        p = turn(p, angle);
+        let half_size = vec2<f32>(select(0.12, 0.115, portrait), 0.032 + 0.043 * bands[i] * strength);
+        let distance = box_distance(p, half_size, 0.003);
+        let shape = 1.0 - smoothstep(-aa, aa, distance);
+        let shape_color = select(ink, accent, i == 1u);
+        color = mix(color, shape_color, shape);
+        let fold = 1.0 - smoothstep(aa * 0.65, aa * 1.6, abs(p.y + half_size.y * 0.28));
+        color = mix(color, paper, fold * shape * 0.72);
+    }
+
+    // Each horizontal region has its own setting width and alignment rhythm.
+    // Contracting type creates real space to travel into: the bounds are
+    // solved from the available page width, so no title is clipped by a kick.
+    // The continuous row phase keeps glyphs joined, including complex scripts.
+    let title_top = 0.115 + strength * 0.030 * (follow - impact);
+    let title_height = select(0.47, 0.58, portrait);
+    let row = (uv.y - title_top) / title_height;
+    // Wide lines need a shallower phase gradient through their glyph height.
+    // This limits slant without reducing the horizontal travel or contraction.
+    let wide_aspect = max(u.resolution.x / u.resolution.y, 1.0);
+    let row_phase = clamp(row, 0.0, 1.0) * (3.0 / (wide_aspect * wide_aspect));
+    let row_wave = 0.5 + 0.5 * sin(travel + row_phase);
+    let setting_width = max(0.58, 0.88 - strength * (0.36 * impact + 0.18 * row_wave));
+    let free_space = 0.88 - setting_width;
+    let alignment = 0.5 + 0.5 * sin(travel * 0.72 - row_phase * 0.70 + follow * 0.75);
+    let setting_left = margin + free_space * alignment;
+    var title_uv = vec2<f32>((uv.x - setting_left) / setting_width, row);
+    title_uv.y += strength * 0.012 * sin(travel * 0.9 + title_uv.x * 2.0) * follow;
     let texel = 1.0 / vec2<f32>(textureDimensions(poster_text));
-    let weight = PARAM_WEIGHT;
+    let weight = min(4.0, PARAM_WEIGHT * (1.0 + 1.25 * strength * impact));
     var coverage = poster_coverage(title_uv);
     // Fill every intervening texel. Sampling only at the outer radius leaves
     // disconnected echoes around thin strokes when the requested weight is
@@ -69,35 +115,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         coverage = max(coverage, poster_coverage(title_uv + vec2<f32>(diagonal.x, -diagonal.y)));
         coverage = max(coverage, poster_coverage(title_uv + vec2<f32>(-diagonal.x, diagonal.y)));
     }
-    color = mix(color, ink, coverage);
+    let luminance = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let accent_luma = dot(accent, luminance);
+    let paper_luma = dot(paper, luminance);
+    let ink_luma = dot(ink, luminance);
+    let paper_contrast = (max(accent_luma, paper_luma) + 0.05) / (min(accent_luma, paper_luma) + 0.05);
+    let ink_contrast = (max(accent_luma, ink_luma) + 0.05) / (min(accent_luma, ink_luma) + 0.05);
+    let reversed_ink = select(paper, ink, ink_contrast > paper_contrast);
+    color = mix(color, mix(ink, reversed_ink, panel), coverage);
 
-    // One graphic gesture below the title: a solid disk with an offset cutout
-    // and thin orbit. Its position reacts slowly; the beat only adjusts the cut.
-    let center_x = select(0.70, 0.65, portrait) + select(0.025, 0.018, portrait) * sin(drift * 0.55) * motion;
-    let center = vec2<f32>(center_x, select(0.735, 0.785, portrait));
-    let p = (uv - center) * u.resolution / min(u.resolution.x, u.resolution.y);
-    let radius = select(0.132, 0.14, portrait) * (1.0 + 0.06 * energy * motion);
-    let aa = 1.0 / min(u.resolution.x, u.resolution.y);
-    let disk = 1.0 - smoothstep(radius - aa, radius + aa, length(p));
-    color = mix(color, accent, disk);
-    let cut_center = vec2<f32>(0.038 + 0.008 * pulse * motion, -0.036);
-    let cut = 1.0 - smoothstep(radius * 0.64 - aa, radius * 0.64 + aa, length(p - cut_center));
-    color = mix(color, paper, cut * disk);
-    let orbit_p = turn(p, -0.32 + 0.10 * phrase * motion);
-    let ellipse = length(orbit_p / vec2<f32>(1.65, 0.42));
-    let orbit = 1.0 - smoothstep(aa * 0.8, aa * 1.8, abs(ellipse - radius));
-    color = mix(color, ink, orbit * 0.78);
-
-    // A compact three-band signature occupies the opposite grid column.
-    let band_top = select(0.665, 0.735, portrait);
-    let bands = vec3<f32>(u.bass, u.mid, u.high);
-    for (var i = 0u; i < 3u; i++) {
-        let row = band_top + f32(i) * 0.028;
-        let length = 0.08 + (0.10 + 0.025 * f32(i)) * bands[i] * motion;
-        let mark = poster_rect(uv, vec2<f32>(margin, row), vec2<f32>(margin + length, row + 0.008));
-        color = mix(color, select(ink, accent, i == 0u), mark);
-    }
-    let bottom_rule = poster_rect(uv, vec2<f32>(margin, 0.929), vec2<f32>(1.0 - margin, 0.930));
-    color = mix(color, ink, bottom_rule * 0.25);
+    let bottom_rule = poster_rect(uv, vec2<f32>(margin, 0.941), vec2<f32>(1.0 - margin, 0.943));
+    color = mix(color, ink, bottom_rule * 0.45);
     return vec4<f32>(color, 1.0);
 }

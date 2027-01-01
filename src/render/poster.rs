@@ -67,12 +67,19 @@ impl PosterText {
         let make_overlay = |size| TextOverlay::new(size, font_path, font_bytes, font_family);
         let (overlay, layout) = fit_title(&title, available, make_overlay)?;
 
+        // Height-limited titles can leave most of a wide mask empty. Trim at
+        // most a quarter of its width so even a single glyph keeps its shape.
+        // Center the block as a unit and keep line starts aligned within it.
+        let mask_width = (layout.width + 2 * pad_x)
+            .max((mask_width * 3).div_ceil(4))
+            .max(16);
+        let left = (mask_width - layout.width) / 2;
         let mut batch = OverlayBatch::default();
         let top = pad_y + (available[1] - layout.height) / 2;
         for (index, line) in layout.lines.iter().enumerate() {
             // Place actual ink, including accents and negative bearings, at
             // the same left edge. The pen itself may legitimately be negative.
-            let x = i64::from(pad_x) - line.bounds[0];
+            let x = i64::from(left) - line.bounds[0];
             let y = i64::from(top + index as u32 * layout.step) - line.bounds[1];
             overlay.composite_at(
                 &mut batch,
@@ -155,8 +162,8 @@ fn normalize_title(title: &str) -> String {
 fn mask_size(width: u32, height: u32, device_limit: u32) -> Result<[u32; 2]> {
     ensure!(width > 0 && height > 0, "Poster viewport must be nonzero");
     // Keep these fractions in sync with the title rectangle in main.wgsl.
-    let region_width = width as f64 * 0.84;
-    let region_height = height as f64 * if height > width { 0.54 } else { 0.44 };
+    let region_width = width as f64 * 0.88;
+    let region_height = height as f64 * if height > width { 0.58 } else { 0.47 };
     let limit = MAX_MASK_SIDE.min(device_limit);
     ensure!(
         limit >= 16,
@@ -328,8 +335,8 @@ mod tests {
 
     #[test]
     fn mask_dimensions_are_bounded_and_portrait_aware() {
-        assert_eq!(mask_size(1920, 1080, 8192).unwrap(), [1613, 475]);
-        assert_eq!(mask_size(1080, 1920, 8192).unwrap(), [907, 1037]);
+        assert_eq!(mask_size(1920, 1080, 8192).unwrap(), [1690, 508]);
+        assert_eq!(mask_size(1080, 1920, 8192).unwrap(), [950, 1114]);
         for [width, height] in [[16000, 9000], [9000, 16000], [1, 1]] {
             let size = mask_size(width, height, 1024).unwrap();
             assert!(size.into_iter().all(|side| (16..=1024).contains(&side)));
@@ -359,19 +366,12 @@ mod tests {
     fn title_mask_has_coverage_and_clear_guard_bands() -> Result<()> {
         use crate::render::{frame, gpu::GpuContext};
         let GpuContext { device, queue } = GpuContext::new(None)?;
-        let mask = PosterText::new(
-            &device,
-            &queue,
-            "Échos gj",
-            None,
-            Some(FONT),
-            None,
-            640,
-            360,
-        )?;
+        let mask = PosterText::new(&device, &queue, "É\ngj", None, Some(FONT), None, 640, 360)?;
         let texture = mask.view().texture();
         let width = texture.width();
         let height = texture.height();
+        let full_width = mask_size(640, 360, device.limits().max_texture_dimension_2d)?[0];
+        assert_eq!(width, (full_width * 3).div_ceil(4));
         let stride =
             width.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -406,15 +406,21 @@ mod tests {
             .get_mapped_range()
             .map_err(std::io::Error::other)?;
         let mut coverage = 0;
+        let (mut left, mut right) = (width as usize, 0);
         for (y, row) in pixels.chunks_exact(stride as usize).enumerate() {
             for (x, alpha) in row[..width as usize].iter().enumerate() {
-                coverage += usize::from(*alpha > 0);
+                if *alpha > 0 {
+                    left = left.min(x);
+                    right = right.max(x);
+                    coverage += 1;
+                }
                 if x < 2 || x >= width as usize - 2 || y < 2 || y >= height as usize - 2 {
                     assert_eq!(*alpha, 0, "title touches guard band at ({x}, {y})");
                 }
             }
         }
         assert!(coverage > 100);
+        assert!(left.abs_diff(width as usize - 1 - right) <= 2);
         drop(pixels);
         buffer.unmap();
         Ok(())
