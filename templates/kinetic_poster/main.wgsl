@@ -29,7 +29,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let energy = clamp(scene.motion.x, 0.0, 1.0);
     let phrase = sin(scene.motion.z * MODERN_PI);
     let pulse = clamp(u.beat_intensity, 0.0, 1.0);
-    let drift = scene.motion.y * 0.42;
+    let drift = scene.motion.y * 0.42 + hash21(vec2<f32>(4.7, 8.1)) * MODERN_TAU;
     var color = paper;
 
     // A restrained top rule and a moving accent tab establish the page grid.

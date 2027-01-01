@@ -60,7 +60,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     sand *= 0.35 + 0.65 * diffuse;
     sand *= 0.84 + 0.25 * grain_color;
     sand += scene.background.rgb * grain_glint * grain_mask * (0.06 + u.high * 0.08);
-    let shadow = exp(-pow((radius - 0.84) / 0.24, 2.0)) * 0.09;
+    let shadow = exp(-square((radius - 0.84) / 0.24)) * 0.09;
     let background = paper_background(p) * (1.0 - shadow);
     return vec4<f32>(max(mix(background, sand, coverage), vec3<f32>(0.0)), 1.0);
 }

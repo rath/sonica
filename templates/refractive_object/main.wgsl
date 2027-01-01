@@ -26,9 +26,9 @@ fn glass_environment(direction: vec3<f32>) -> vec3<f32> {
     let horizon = smoothstep(-0.55, 0.65, direction.y);
     var color = mix(scene.background.rgb * 0.55, scene.background.rgb, horizon);
     let diagonal = (direction.x + direction.y * 0.46) * 3.5;
-    let band = exp(-pow((diagonal + 0.28) / 0.26, 2.0));
+    let band = exp(-square((diagonal + 0.28) / 0.26));
     color = mix(color, scene.accent.rgb, band * 0.7);
-    let dark_band = exp(-pow((diagonal - 0.44) / 0.16, 2.0));
+    let dark_band = exp(-square((diagonal - 0.44) / 0.16));
     color = mix(color, scene.foreground.rgb, dark_band * 0.66);
     let softbox = pow(max(dot(direction, normalize(vec3<f32>(-0.6, 0.8, 0.9))), 0.0), 36.0);
     return color + vec3<f32>(softbox * 1.3);
@@ -38,7 +38,7 @@ fn glass_environment(direction: vec3<f32>) -> vec3<f32> {
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let p = canvas(in.uv);
     let pixel = 2.0 / min(u.resolution.x, u.resolution.y);
-    let floor_shadow = exp(-pow(p.x / 0.66, 2.0) - pow((p.y - 0.73) / 0.095, 2.0));
+    let floor_shadow = exp(-square(p.x / 0.66) - square((p.y - 0.73) / 0.095));
     let ground = paper_background(p) * (1.0 - floor_shadow * 0.17);
     let origin = vec3<f32>(0.0, 0.0, 2.8);
     let direction = normalize(vec3<f32>(p.x * 0.88, -p.y * 0.88, -2.4));
@@ -81,8 +81,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         glass_environment(refracted).g,
         glass_environment(refracted_blue).b
     );
-    let facing = max(dot(-direction, normal), 0.0);
-    let f0 = pow((PARAM_IOR - 1.0) / (PARAM_IOR + 1.0), 2.0);
+    let facing = clamp(dot(-direction, normal), 0.0, 1.0);
+    let f0 = square((PARAM_IOR - 1.0) / (PARAM_IOR + 1.0));
     let fresnel = f0 + (1.0 - f0) * pow(1.0 - facing, 5.0);
     let thickness = sqrt(max(1.0 - dot(position.xy / 0.8, position.xy / 0.8), 0.0));
     let absorption = exp(-thickness * (vec3<f32>(1.0) - scene.accent.rgb) * 0.23);

@@ -49,6 +49,11 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
 const MODERN_PI: f32 = 3.14159265359;
 const MODERN_TAU: f32 = 6.28318530718;
 
+// WGSL pow has no defined result for a negative base, even for exponent 2.
+fn square(x: f32) -> f32 {
+    return x * x;
+}
+
 fn canvas(uv: vec2<f32>) -> vec2<f32> {
     return (uv - 0.5) * 2.0 * u.resolution / min(u.resolution.x, u.resolution.y);
 }
