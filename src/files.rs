@@ -10,11 +10,13 @@ use std::path::{Path, PathBuf};
 /// particular, aliases through symlinked directories must compare equal.
 pub fn destination_path(path: &Path) -> Result<PathBuf> {
     match path.symlink_metadata() {
-        Ok(metadata) => ensure!(
-            metadata.is_file(),
-            "Expected a regular output file: {}",
-            path.display()
-        ),
+        Ok(metadata) => {
+            ensure!(metadata.is_file(), "Expected a regular output file: {}", path.display());
+            // Resolving the existing entry also normalizes case and Unicode
+            // aliases on filesystems that treat those spellings as identical.
+            return path.canonicalize()
+                .with_context(|| format!("Cannot resolve output {}", path.display()));
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error).with_context(|| format!("Cannot inspect {}", path.display())),
     }
@@ -89,6 +91,26 @@ mod tests {
         validate_outputs(&audio, Some(&output), Some(&dir.path().join("new.srt")), Some(&captions))?;
         assert_eq!(std::fs::read(&audio)?, b"original audio");
         assert_eq!(std::fs::read(&captions)?, b"original captions");
+        Ok(())
+    }
+
+    #[test]
+    fn catches_filesystem_case_aliases_once_a_destination_exists() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let audio = dir.path().join("Audio.wav");
+        let audio_alias = dir.path().join("audio.wav");
+        std::fs::write(&audio, b"original")?;
+        if audio_alias.exists() {
+            assert!(validate_outputs(&audio, None, Some(&audio_alias), None).is_err());
+        }
+        let subtitles = dir.path().join("Caption.mp4");
+        let video = dir.path().join("caption.mp4");
+        validate_outputs(&audio, Some(&video), Some(&subtitles), None)?;
+        std::fs::write(&subtitles, b"captions")?;
+        let result = validate_outputs(&audio, Some(&video), Some(&subtitles), None);
+        assert_eq!(result.is_err(), video.exists());
+        assert_eq!(std::fs::read(&audio)?, b"original");
+        assert_eq!(std::fs::read(&subtitles)?, b"captions");
         Ok(())
     }
 

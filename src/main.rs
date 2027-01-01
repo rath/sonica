@@ -342,6 +342,15 @@ fn main() -> Result<()> {
         if let Some(ref subtitle_path) = cli.write_subtitles {
             subtitle::srt::write_srt(subtitle_path, &cues)?;
             log::info!("Wrote subtitles to {}", subtitle_path.display());
+            // Two previously missing output names can alias on a case- or
+            // Unicode-insensitive filesystem. Recheck once the SRT exists,
+            // before the video encoder can replace it.
+            files::validate_outputs(
+                input,
+                (!cli.transcribe_only).then_some(cli.output.as_path()),
+                cli.write_subtitles.as_deref(),
+                None,
+            )?;
         }
         if cli.transcribe_only {
             log::info!("Transcription complete; skipping video render");
