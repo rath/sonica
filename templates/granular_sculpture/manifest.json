@@ -1,0 +1,14 @@
+{
+  "name": "granular_sculpture",
+  "display_name": "Granular Sculpture",
+  "description": "A coherent sand-like relief with moving ridges, lit grains and local audio dispersal",
+  "shaders": { "fragment": "main.wgsl" },
+  "scene": true,
+  "palette": "ember",
+  "default_effects": [],
+  "parameters": {
+    "grain_density": { "type": "float", "default": 155.0, "min": 50.0, "max": 260.0 },
+    "sculpture_scale": { "type": "float", "default": 1.0, "min": 0.6, "max": 1.2 },
+    "dispersion": { "type": "float", "default": 0.55, "min": 0.0, "max": 1.0 }
+  }
+}

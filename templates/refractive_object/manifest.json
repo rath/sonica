@@ -1,0 +1,14 @@
+{
+  "name": "refractive_object",
+  "display_name": "Refractive Object",
+  "description": "A softly deformed glass sculpture with procedural refraction and studio reflections",
+  "shaders": { "fragment": "main.wgsl" },
+  "scene": true,
+  "palette": "lagoon",
+  "default_effects": [],
+  "parameters": {
+    "ior": { "type": "float", "default": 1.45, "min": 1.05, "max": 1.8 },
+    "deformation": { "type": "float", "default": 0.55, "min": 0.0, "max": 1.0 },
+    "dispersion": { "type": "float", "default": 0.25, "min": 0.0, "max": 1.0 }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "living_membrane",
+  "display_name": "Living Membrane",
+  "description": "A suspended silk-like membrane with audio-driven tension and fine surface folds",
+  "shaders": { "fragment": "main.wgsl" },
+  "scene": true,
+  "palette": "dusk",
+  "default_effects": [],
+  "parameters": {
+    "tension": { "type": "float", "default": 0.6, "min": 0.0, "max": 1.5 },
+    "folds": { "type": "int", "default": 9, "min": 3, "max": 24 },
+    "translucency": { "type": "float", "default": 0.6, "min": 0.0, "max": 1.0 }
+  }
+}

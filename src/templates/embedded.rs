@@ -13,6 +13,34 @@ pub fn embedded_templates() -> &'static [(&'static str, EmbeddedTemplate)] {
             },
         ),
         (
+            "spectral_relief",
+            EmbeddedTemplate {
+                manifest_json: include_str!("../../templates/spectral_relief/manifest.json"),
+                fragment_wgsl: include_str!("../../templates/spectral_relief/main.wgsl"),
+            },
+        ),
+        (
+            "living_membrane",
+            EmbeddedTemplate {
+                manifest_json: include_str!("../../templates/living_membrane/manifest.json"),
+                fragment_wgsl: include_str!("../../templates/living_membrane/main.wgsl"),
+            },
+        ),
+        (
+            "refractive_object",
+            EmbeddedTemplate {
+                manifest_json: include_str!("../../templates/refractive_object/manifest.json"),
+                fragment_wgsl: include_str!("../../templates/refractive_object/main.wgsl"),
+            },
+        ),
+        (
+            "granular_sculpture",
+            EmbeddedTemplate {
+                manifest_json: include_str!("../../templates/granular_sculpture/manifest.json"),
+                fragment_wgsl: include_str!("../../templates/granular_sculpture/main.wgsl"),
+            },
+        ),
+        (
             "circular_spectrum",
             EmbeddedTemplate {
                 manifest_json: include_str!("../../templates/circular_spectrum/manifest.json"),
