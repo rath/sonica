@@ -66,6 +66,12 @@ pub fn validate_effects(effects: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Whether resolving these specs produces any passes, including preset and
+/// `none` semantics. Callers can avoid allocating unused scratch textures.
+pub fn has_effects(effects: &[String]) -> Result<bool> {
+    Ok(!expand_effects(effects)?.is_empty())
+}
+
 /// Parse one `name` or `name:strength` spec into its parts.
 ///
 /// `name` must be lower-case alnum/underscore (matches the effect ids);
@@ -142,6 +148,28 @@ impl PostProcessChain {
         let inputs: Vec<_> = (0..expanded.len().min(2))
             .map(|_| frame::target(device, width, height))
             .collect();
+        Self::from_targets(device, &expanded, output_format, &inputs)
+    }
+
+    /// Several sequential templates can share the same two scratch textures.
+    /// Their final output must be independent of these targets so chains with
+    /// different lengths cannot read and write the same texture in one pass.
+    pub fn new_with_targets(
+        device: &wgpu::Device,
+        effects: &[String],
+        output_format: wgpu::TextureFormat,
+        targets: &[wgpu::TextureView; 2],
+    ) -> Result<Self> {
+        let expanded = expand_effects(effects)?;
+        Self::from_targets(device, &expanded, output_format, targets)
+    }
+
+    fn from_targets(
+        device: &wgpu::Device,
+        expanded: &[EffectSpec],
+        output_format: wgpu::TextureFormat,
+        inputs: &[wgpu::TextureView],
+    ) -> Result<Self> {
         let mut passes = Vec::with_capacity(expanded.len());
         for (index, effect) in expanded.iter().enumerate() {
             let shader = get_effect_shader(&effect.name)
@@ -576,6 +604,25 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scratch_allocation_follows_effect_expansion() {
+        for specs in [
+            vec![],
+            vec!["none"],
+            vec!["none:0.5"],
+            vec!["bloom", "none:2"],
+            vec!["none", "crt"],
+        ] {
+            let specs: Vec<_> = specs.into_iter().map(String::from).collect();
+            assert!(!has_effects(&specs).unwrap(), "{specs:?}");
+        }
+        for specs in [vec!["bloom"], vec!["crt:0.5"], vec!["color_grading:0"]] {
+            let specs: Vec<_> = specs.into_iter().map(String::from).collect();
+            assert!(has_effects(&specs).unwrap(), "{specs:?}");
+        }
+        assert!(has_effects(&["bloom:not-a-number".into()]).is_err());
+    }
 
     /// The registry drives `--help` and validation, so an effect that has a
     /// shader but no entry would be undocumented and rejected as a typo.

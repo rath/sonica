@@ -8,7 +8,6 @@ use super::manifest::{ParamDef, ParamType, TemplateManifest};
 pub struct LoadedTemplate {
     pub manifest: TemplateManifest,
     pub fragment_shader: String,
-    pub compute_shader: Option<String>,
 }
 
 /// Search user assets before assets next to the executable and source tree.
@@ -123,7 +122,6 @@ fn load_template_dir(template_dir: &Path) -> Result<LoadedTemplate> {
     Ok(LoadedTemplate {
         manifest,
         fragment_shader,
-        compute_shader: None,
     })
 }
 
@@ -154,7 +152,6 @@ fn load_template_embedded(name: &str) -> Result<LoadedTemplate> {
     Ok(LoadedTemplate {
         manifest,
         fragment_shader,
-        compute_shader: None,
     })
 }
 
@@ -397,6 +394,7 @@ mod tests {
                 compute: None,
             },
             default_effects: vec![],
+            fft_history: false,
             parameters: parameters
                 .into_iter()
                 .map(|(name, kind, default)| {

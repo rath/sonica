@@ -202,6 +202,61 @@ fn relative_paths_with_colons_are_local_files() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires a GPU and FFmpeg"]
+fn template_switches_preserve_default_effects_and_explicit_overrides() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("config.toml"), "")?;
+    for (name, effects) in [
+        ("000_plain", vec![]),
+        ("001_single", vec!["vignette"]),
+        ("002_double", vec!["vignette", "vignette"]),
+    ] {
+        let template = dir.path().join("templates").join(name);
+        fs::create_dir_all(&template)?;
+        fs::write(template.join("manifest.json"), serde_json::json!({
+            "name": name, "display_name": name,
+            "shaders": {"fragment": "main.wgsl"}, "default_effects": effects,
+        }).to_string())?;
+        fs::write(template.join("main.wgsl"),
+            "// #import \"common.wgsl\"\n@fragment fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> { return vec4<f32>(0.5, 0.5, 0.5, 1.0); }\n")?;
+    }
+    let listing = run(Command::new(env!("CARGO_BIN_EXE_sonica"))
+        .current_dir(dir.path()).args(["--config", "config.toml", "--list-templates"]))?;
+    let count = String::from_utf8(listing)?.lines().skip(1).count();
+    // Two frames per template, including any other discoverable templates.
+    let source = format!("anullsrc=r=48000:d={}", count as f64 / 5.0);
+    run(Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", &source])
+        .arg(dir.path().join("audio.wav")))?;
+    for override_effects in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sonica"));
+        command.current_dir(dir.path()).args([
+            "audio.wav", "--config", "config.toml", "-t", "all", "-o", "all.mp4",
+            "--width", "64", "--height", "64", "--fps", "10", "--crf", "0",
+        ]);
+        if override_effects { command.args(["--effects", "none"]); }
+        run(&mut command)?;
+        let pixels = run(Command::new("ffmpeg").args(["-v", "error", "-i"])
+            .arg(dir.path().join("all.mp4"))
+            .args(["-map", "0:v:0", "-frames:v", "6", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]))?;
+        let frame_size = 64 * 64 * 3;
+        assert_eq!(pixels.len(), 6 * frame_size);
+        let corner = |frame: usize| pixels[frame * frame_size];
+        let center = |frame: usize| pixels[frame * frame_size + (32 * 64 + 32) * 3];
+        for frame in [0, 2, 4] {
+            assert!(center(frame).abs_diff(center(0)) <= 3, "center at {frame}");
+        }
+        if override_effects {
+            assert_eq!(corner(0), corner(2));
+            assert_eq!(corner(2), corner(4));
+        } else {
+            assert!(corner(0).saturating_sub(corner(2)) > 20);
+            assert!(corner(2).saturating_sub(corner(4)) > 10);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires Metal, AVFoundation H.264/HEVC, FFmpeg and ffprobe"]

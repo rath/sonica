@@ -7,7 +7,6 @@ use crate::{
     render::{
         frame::{self, ReadbackRing},
         gpu::GpuContext,
-        postprocess::PostProcessChain,
     },
 };
 use anyhow::{ensure, Result};
@@ -62,7 +61,7 @@ impl Encoder {
         gpu: &GpuContext,
         cli: &Cli,
         input: &Path,
-        chain: &PostProcessChain,
+        reusable_output: Option<&wgpu::TextureView>,
     ) -> Result<Self> {
         #[cfg(target_os = "macos")]
         if cli.native_codec() {
@@ -75,8 +74,7 @@ impl Encoder {
             return Ok(Self(Backend::Apple(Box::new(encoder))));
         }
 
-        let scene = chain
-            .reusable_output()
+        let scene = reusable_output
             .cloned()
             .unwrap_or_else(|| frame::target(&gpu.device, cli.width, cli.height));
         let ring = ReadbackRing::new(&gpu.device, scene.texture())?;

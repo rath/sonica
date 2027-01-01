@@ -1,6 +1,6 @@
-// Spectrogram - scrolling time-frequency heatmap
-// Since we can't do feedback textures without compute, we display the current
-// frame's FFT as a column and use time-based positioning
+// Spectrogram - retained FFT history scrolling from right to left.
+// Each texture row is one completed audio-analysis frame. The CPU writes
+// only the current row, so future spectra are never exposed.
 
 struct FrameUniforms {
     resolution: vec2<f32>,
@@ -17,12 +17,13 @@ struct FrameUniforms {
     bass: f32,
     mid: f32,
     high: f32,
-    _padding: f32,
+    sample_rate: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: FrameUniforms;
 @group(0) @binding(1) var<storage, read> fft_bins: array<f32>;
 @group(0) @binding(2) var<storage, read> waveform: array<f32>;
+@group(0) @binding(3) var fft_history: texture_2d<f32>;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -88,56 +89,34 @@ fn colormap(t: f32) -> vec3<f32> {
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let uv = in.uv;
-    let num_bins = arrayLength(&fft_bins);
-
-    // Vertical axis = frequency (log scale), bottom = low freq
+    let dimensions = textureDimensions(fft_history);
     let freq_t = 1.0 - uv.y;
-
-    // Log frequency mapping
-    let min_freq = 20.0;
-    let max_freq = 20000.0;
-    let freq = min_freq * pow(max_freq / min_freq, freq_t);
-    let bin_f = freq / max_freq * f32(num_bins);
-    let bin_lo = u32(floor(bin_f));
-    let bin_hi = min(bin_lo + 1u, num_bins - 1u);
-
-    var fft_val = 0.0;
-    if bin_lo < num_bins {
-        let frac = bin_f - floor(bin_f);
-        fft_val = mix(fft_bins[bin_lo], fft_bins[min(bin_hi, num_bins - 1u)], frac);
-    }
-
-    // Current column position (rightmost = current time)
-    let progress = u.time / max(u.duration, 0.001);
-    let col_pos = progress;
-
-    // Horizontal: current frame is drawn as a thin band at the current position
-    // Everything else fades to black
-    let dist_from_cursor = abs(uv.x - col_pos);
-
-    // Show a narrow column of the current FFT
-    let column_width = 1.5 / u.resolution.x;
-
-    if dist_from_cursor < column_width {
-        // Current column
-        let intensity = pow(fft_val, 0.6);
-        let color = colormap(intensity);
-        return vec4<f32>(color, 1.0);
-    }
-
-    // Trail: fade based on distance from cursor
-    let trail_length = 0.3 / PARAM_SCROLL_SPEED;
-    let behind = col_pos - uv.x;
-    if behind > 0.0 && behind < trail_length {
-        let fade = 1.0 - behind / trail_length;
-        let trail_intensity = pow(fft_val, 0.6) * fade * fade;
-        let color = colormap(trail_intensity) * fade;
-        return vec4<f32>(color, 1.0);
-    }
-
-    // Background with frequency scale hint
     let grid_lines = smoothstep(0.005, 0.0, abs(fract(freq_t * 10.0) - 0.5) - 0.48);
-    let bg = vec3<f32>(0.01, 0.01, 0.02) + vec3<f32>(0.02) * grid_lines;
+    let background = vec3<f32>(0.01, 0.01, 0.02) + vec3<f32>(0.02) * grid_lines;
 
-    return vec4<f32>(bg, 1.0);
+    // Five seconds at normal speed. The oldest visible row must still be
+    // retained in the bounded ring; faster frame rates can shorten the span.
+    let span = min(5.0 * u.fps / PARAM_SCROLL_SPEED, f32(dimensions.y - 1u));
+    // UVs address pixel centers: the rightmost center is 1 - 0.5 / width,
+    // not 1. Without this offset narrow images skip the newest FFT frames.
+    let pixels_from_right = max((1.0 - uv.x) * u.resolution.x - 0.5, 0.0);
+    let age = u32(round(pixels_from_right / max(u.resolution.x - 1.0, 1.0) * span));
+    if age > u.frame || age >= dimensions.y {
+        return vec4<f32>(background, 1.0);
+    }
+    let row = (u.frame - age) % dimensions.y;
+
+    // Keep a fixed 20 Hz–20 kHz axis across input sample rates. Frequencies
+    // above the source Nyquist limit have no FFT data and stay blank.
+    let frequency = 20.0 * pow(1000.0, freq_t);
+    let bin_f = frequency / max(u.sample_rate * 0.5, 1.0) * f32(dimensions.x);
+    let bin_lo = u32(floor(bin_f));
+    if bin_lo >= dimensions.x {
+        return vec4<f32>(background, 1.0);
+    }
+    let bin_hi = min(bin_lo + 1u, dimensions.x - 1u);
+    let low = textureLoad(fft_history, vec2<i32>(i32(bin_lo), i32(row)), 0).r;
+    let high = textureLoad(fft_history, vec2<i32>(i32(bin_hi), i32(row)), 0).r;
+    let intensity = pow(max(mix(low, high, fract(bin_f)), 0.0), 0.6);
+    return vec4<f32>(colormap(intensity), 1.0);
 }

@@ -15,7 +15,7 @@ struct FrameUniforms {
     bass: f32,
     mid: f32,
     high: f32,
-    _padding: f32,
+    sample_rate: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: FrameUniforms;
@@ -56,7 +56,7 @@ fn sample_fft_log(t: f32, num_bins: u32) -> f32 {
     let min_freq = 20.0;
     let max_freq = 20000.0;
     let freq = min_freq * pow(max_freq / min_freq, t);
-    let bin_f = freq / max_freq * f32(num_bins);
+    let bin_f = freq / max(u.sample_rate * 0.5, 1.0) * f32(num_bins);
     let bin_lo = u32(floor(bin_f));
     let bin_hi = min(bin_lo + 1u, num_bins - 1u);
     if bin_lo >= num_bins { return 0.0; }

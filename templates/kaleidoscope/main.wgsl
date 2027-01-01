@@ -15,7 +15,7 @@ struct FrameUniforms {
     bass: f32,
     mid: f32,
     high: f32,
-    _padding: f32,
+    sample_rate: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: FrameUniforms;

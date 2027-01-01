@@ -15,7 +15,8 @@ use indicatif::{ProgressBar, ProgressStyle};
 
 use cli::Cli;
 use render::gpu::GpuContext;
-use render::pipeline::{ComputePipelineWrapper, FrameUniforms, RenderPipeline};
+use render::pipeline::{FrameUniforms, RenderPipeline};
+use render::fft_history::FftHistory;
 use render::frame::{self, TEXTURE_FORMAT};
 use render::overlay::{OverlayBatch, OverlayRenderer};
 use render::postprocess::PostProcessChain;
@@ -157,10 +158,16 @@ fn apply_config(cli: &mut Cli, matches: &ArgMatches, cfg: config::Config) {
     }
 }
 
+/// An explicit CLI/config effect list applies to every template. Otherwise
+/// each template retains its own defaults, including when cycling through all.
+fn resolved_effects<'a>(requested: &'a [String], defaults: &'a [String]) -> &'a [String] {
+    if requested.is_empty() { defaults } else { requested }
+}
+
 struct TemplateSlot {
     pipeline: RenderPipeline,
     bind_group: wgpu::BindGroup,
-    compute_pipeline: Option<ComputePipelineWrapper>,
+    postprocess: PostProcessChain,
     name: String,
     end_frame: usize,
 }
@@ -373,6 +380,7 @@ fn main() -> Result<()> {
     log::info!("Analyzing audio...");
     let (global, frames) = audio::analysis::analyze(&audio_data, cli.fps, cli.smoothing)?;
 
+    let sample_rate = audio_data.sample_rate;
     drop(audio_data);
     let total_frames = frames.len();
     anyhow::ensure!(total_frames > 0, "Audio produced no video frames");
@@ -389,21 +397,13 @@ fn main() -> Result<()> {
         anyhow::bail!("No templates found");
     }
 
-    // Determine effects: "none" disables all, CLI > template defaults
-    let first_template = loader::load_template(&template_names[0])?;
-    let effects = if cli.effects.iter().any(|e| e == "none") {
-        Vec::new()
-    } else if cli.effects.is_empty() {
-        first_template.manifest.default_effects.clone()
-    } else {
-        cli.effects.clone()
-    };
-    drop(first_template);
-
-    // Validate the resolved list, not just the CLI args: a typo in a template's
-    // `default_effects` used to slip past validation and only warn mid-render,
-    // silently producing a video missing that effect.
-    render::postprocess::validate_effects(&effects)?;
+    let num_templates = template_names.len().min(total_frames);
+    let templates = template_names.iter().take(num_templates)
+        .map(|name| loader::load_template(name))
+        .collect::<Result<Vec<_>>>()?;
+    for template in &templates {
+        render::postprocess::validate_effects(resolved_effects(&cli.effects, &template.manifest.default_effects))?;
+    }
 
     // 4. Initialize GPU
     log::info!("Initializing GPU...");
@@ -413,12 +413,16 @@ fn main() -> Result<()> {
     } else {
         TEXTURE_FORMAT
     };
-    let pp_chain = PostProcessChain::new(
-        &gpu.device, cli.width, cli.height, &effects, output_format,
-    )?;
-    if !effects.is_empty() {
-        log::info!("Post-processing effects: {:?}", effects);
-    }
+    // Template pipelines share scratch textures because only one template is
+    // active per frame. Multi-template rendering uses a separate final target
+    // so chains with different pass counts cannot sample their own output.
+    let uses_effects = templates.iter().map(|template| {
+        render::postprocess::has_effects(resolved_effects(&cli.effects, &template.manifest.default_effects))
+    }).collect::<Result<Vec<_>>>()?.into_iter().any(|enabled| enabled);
+    let shared_targets = (num_templates > 1 && uses_effects).then(|| [
+        frame::target(&gpu.device, cli.width, cli.height),
+        frame::target(&gpu.device, cli.width, cli.height),
+    ]);
 
     // 5. Create shared GPU buffers
     let uniform_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -444,43 +448,45 @@ fn main() -> Result<()> {
         mapped_at_creation: false,
     });
 
-    // 7. Build per-template pipelines and bind groups, assign frame ranges
-    let num_templates = template_names.len().min(total_frames);
+    let fft_history = templates.iter().any(|template| template.manifest.fft_history)
+        .then(|| FftHistory::new(&gpu.device, num_fft_bins as u32, cli.fps))
+        .transpose()?;
+
+    // Build per-template pipelines and bind groups, assigning frame ranges.
     let frames_per_template = total_frames / num_templates;
     let mut slots: Vec<TemplateSlot> = Vec::with_capacity(num_templates);
 
-    for (i, name) in template_names.iter().take(num_templates).enumerate() {
-        let tmpl = loader::load_template(name)?;
+    for (i, tmpl) in templates.into_iter().enumerate() {
+        let effects = resolved_effects(&cli.effects, &tmpl.manifest.default_effects);
+        let postprocess = if let Some(targets) = &shared_targets {
+            PostProcessChain::new_with_targets(&gpu.device, effects, output_format, targets)?
+        } else {
+            PostProcessChain::new(&gpu.device, cli.width, cli.height, effects, output_format)?
+        };
         let shader_src =
             loader::inject_params(&tmpl.fragment_shader, &tmpl.manifest, &param_overrides)?;
-        let pipeline = RenderPipeline::new(&gpu.device, &shader_src, pp_chain.template_format())?;
-
+        let pipeline = if tmpl.manifest.fft_history {
+            RenderPipeline::new_with_history(&gpu.device, &shader_src, postprocess.template_format(), true)?
+        } else {
+            RenderPipeline::new(&gpu.device, &shader_src, postprocess.template_format())?
+        };
+        let mut entries = vec![
+            wgpu::BindGroupEntry { binding: 0, resource: uniform_buffer.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: fft_buffer.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: waveform_buffer.as_entire_binding() },
+        ];
+        if tmpl.manifest.fft_history {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(fft_history.as_ref().context("Missing FFT history")?.view()),
+            });
+        }
         let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("main_bind_group"),
             layout: &pipeline.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: fft_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: waveform_buffer.as_entire_binding(),
-                },
-            ],
+            entries: &entries,
         });
-
-        let compute_pipeline = if let Some(ref compute_src) = tmpl.compute_shader {
-            let compute_src =
-                loader::inject_params(compute_src, &tmpl.manifest, &param_overrides)?;
-            Some(ComputePipelineWrapper::new(&gpu.device, &compute_src)?)
-        } else {
-            None
-        };
+        log::info!("Template {} effects: {:?}", tmpl.manifest.display_name, effects);
 
         let start_frame = i * frames_per_template;
         let end_frame = if i == num_templates - 1 {
@@ -497,7 +503,7 @@ fn main() -> Result<()> {
         slots.push(TemplateSlot {
             pipeline,
             bind_group,
-            compute_pipeline,
+            postprocess,
             name: tmpl.manifest.display_name.clone(),
             end_frame,
         });
@@ -612,7 +618,12 @@ fn main() -> Result<()> {
     let mut overlay_pass = labels.enabled()
         .then(|| OverlayRenderer::new(&gpu.device, output_format.remove_srgb_suffix()))
         .transpose()?;
-    let mut encoder = Encoder::new(&gpu, &cli, input, &pp_chain)?;
+    let reusable_output = if num_templates == 1 {
+        slots[0].postprocess.reusable_output()
+    } else {
+        None
+    };
+    let mut encoder = Encoder::new(&gpu, &cli, input, reusable_output)?;
 
     for (frame_idx, frame) in frames.into_iter().enumerate() {
         // Advance to the correct template slot
@@ -625,23 +636,21 @@ fn main() -> Result<()> {
         let slot = &slots[current_slot_idx];
 
         // Update uniforms
-        let uniforms = build_uniforms(&frame, frame_idx as u32, cli.width, cli.height, cli.fps, global.duration);
+        let uniforms = build_uniforms(&frame, frame_idx as u32, cli.width, cli.height, cli.fps, global.duration, sample_rate);
         gpu.queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         gpu.queue.write_buffer(&fft_buffer, 0, bytemuck::cast_slice(&frame.fft_bins));
         gpu.queue.write_buffer(&waveform_buffer, 0, bytemuck::cast_slice(&frame.waveform));
 
-        // Compute dispatch (if template has a compute shader)
-        if let Some(ref _compute) = slot.compute_pipeline {
-            // TODO: create compute bind group, dispatch, and submit
-            // Requires output buffer binding and workgroup size configuration
+        if let Some(history) = &fft_history {
+            history.write(&gpu.queue, frame_idx as u32, &frame.fft_bins)?;
         }
 
         encoder.render(&gpu, |commands, output, overlay| {
             frame::draw_fullscreen(
-                commands, "template", pp_chain.template_target(output),
+                commands, "template", slot.postprocess.template_target(output),
                 &slot.pipeline.pipeline, &slot.bind_group,
             );
-            pp_chain.run(commands, &gpu.queue, frame.time, output);
+            slot.postprocess.run(commands, &gpu.queue, frame.time, output);
             if let Some(pass) = &mut overlay_pass {
                 labels.compose(&mut batch, frame.time);
                 pass.draw(&gpu.device, &gpu.queue, commands, overlay, &mut batch)?;
@@ -725,6 +734,7 @@ fn build_uniforms(
     height: u32,
     fps: u32,
     duration: f32,
+    sample_rate: u32,
 ) -> FrameUniforms {
     FrameUniforms {
         resolution: [width as f32, height as f32],
@@ -741,7 +751,7 @@ fn build_uniforms(
         bass: frame.bass,
         mid: frame.mid,
         high: frame.high,
-        _padding: 0.0,
+        sample_rate: sample_rate as f32,
     }
 }
 

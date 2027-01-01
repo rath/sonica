@@ -1,7 +1,8 @@
 {
   "name": "spectrogram",
   "display_name": "Spectrogram",
-  "description": "Scrolling time-frequency heatmap visualization",
+  "description": "Scrolling time-frequency heatmap with retained FFT history",
+  "fft_history": true,
   "shaders": {
     "fragment": "main.wgsl"
   },

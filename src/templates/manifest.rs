@@ -11,6 +11,9 @@ pub struct TemplateManifest {
     pub shaders: ShaderPaths,
     #[serde(default)]
     pub default_effects: Vec<String>,
+    /// Opt in to the bounded FFT history texture at group 0, binding 3.
+    #[serde(default)]
+    pub fft_history: bool,
     #[serde(default)]
     pub parameters: HashMap<String, ParamDef>,
     /// Catch-all for keys the schema does not know about. Handwritten
