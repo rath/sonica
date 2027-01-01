@@ -444,6 +444,181 @@ fn seeded_ink_pipeline_preserves_motion_and_explicit_art_direction() -> Result<(
     Ok(())
 }
 
+#[test]
+#[ignore = "requires a GPU and FFmpeg with libx264"]
+fn modern_templates_respond_to_attacks_at_thumbnail_size() -> Result<()> {
+    const WIDTH: usize = 160;
+    const HEIGHT: usize = 96;
+    const FPS: usize = 20;
+    const FRAME_SIZE: usize = WIDTH * HEIGHT * 3;
+    const ATTACKS: [usize; 3] = [30, 55, 80];
+    const RESPONSE_FRAMES: usize = 9;
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("config.toml"), "")?;
+    // Three-band diagnostic bursts exercise bass, mids and highs. Long silence
+    // on either side distinguishes audio response from a free-running loop.
+    run(Command::new("ffmpeg").current_dir(dir.path()).args([
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc='if(between(t,1.5,1.7)+between(t,2.75,2.95)+between(t,4,4.2),0.24*(sin(2*PI*90*t)+sin(2*PI*660*t)+sin(2*PI*4500*t)),0)':sample_rate=48000:duration=7",
+        "attacks.wav",
+    ]))?;
+
+    // Average 4x4 blocks so codec noise or fine grain cannot stand in for a
+    // visible change of form. Contrast normalization rejects brightness-only
+    // pulses while the absolute difference prevents amplifying near-black noise.
+    let thumbnail = |frame: &[u8]| -> Vec<f64> {
+        (0..HEIGHT / 4)
+            .flat_map(|y| {
+                (0..WIDTH / 4).map(move |x| {
+                    let mut light = 0.0;
+                    for dy in 0..4 {
+                        for dx in 0..4 {
+                            let i = ((y * 4 + dy) * WIDTH + x * 4 + dx) * 3;
+                            light += 0.2126 * f64::from(frame[i])
+                                + 0.7152 * f64::from(frame[i + 1])
+                                + 0.0722 * f64::from(frame[i + 2]);
+                        }
+                    }
+                    light / 16.0
+                })
+            })
+            .collect()
+    };
+    let change = |a: &[f64], b: &[f64]| -> (f64, f64) {
+        let n = a.len() as f64;
+        let mean_a = a.iter().sum::<f64>() / n;
+        let mean_b = b.iter().sum::<f64>() / n;
+        let deviation = |v: &[f64], mean: f64| {
+            (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n)
+                .sqrt()
+                .max(5.0)
+        };
+        let std_a = deviation(a, mean_a);
+        let std_b = deviation(b, mean_b);
+        let absolute = a.iter().zip(b).map(|(a, b)| (a - b).abs()).sum::<f64>() / n;
+        let shape = (a
+            .iter()
+            .zip(b)
+            .map(|(a, b)| ((a - mean_a) / std_a - (b - mean_b) / std_b).powi(2))
+            .sum::<f64>()
+            / n)
+            .sqrt();
+        (absolute, shape)
+    };
+
+    let mut failures = Vec::new();
+    for template in [
+        "spectral_relief",
+        "living_membrane",
+        "refractive_object",
+        "kinetic_poster",
+        "granular_sculpture",
+        "ink_flow",
+    ] {
+        run(Command::new(env!("CARGO_BIN_EXE_sonica"))
+            .current_dir(dir.path())
+            .args([
+                "attacks.wav",
+                "--config",
+                "config.toml",
+                "-t",
+                template,
+                "-o",
+                "out.mp4",
+                "--width",
+                &WIDTH.to_string(),
+                "--height",
+                &HEIGHT.to_string(),
+                "--fps",
+                &FPS.to_string(),
+                "--seed",
+                "7",
+                "--effects",
+                "none",
+                "--codec",
+                "libx264",
+                "--crf",
+                "18",
+            ]))?;
+        let pixels = run(Command::new("ffmpeg").current_dir(dir.path()).args([
+            "-v",
+            "error",
+            "-i",
+            "out.mp4",
+            "-map",
+            "0:v:0",
+            "-fps_mode",
+            "passthrough",
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ]))?;
+        ensure!(
+            pixels.len() == 7 * FPS * FRAME_SIZE,
+            "{template}: frame count"
+        );
+        let frames: Vec<_> = pixels
+            .as_chunks::<FRAME_SIZE>()
+            .0
+            .iter()
+            .map(|frame| thumbnail(frame))
+            .collect();
+        // Stop 200 ms before the first attack, beyond the FFT half-window.
+        let silent_motion = (5..ATTACKS[0] - 4)
+            .map(|i| change(&frames[5], &frames[i]).0)
+            .fold(0.0, f64::max);
+        if silent_motion >= 1.5 {
+            failures.push(format!(
+                "{template}: moves before the first sound ({silent_motion:.3}/255)"
+            ));
+        }
+
+        let mut active_motion = 0.0;
+        for attack in ATTACKS {
+            let baseline = &frames[attack - 5];
+            let response = attack + 1..=attack + RESPONSE_FRAMES;
+            let changes: Vec<_> = response
+                .clone()
+                .map(|i| change(baseline, &frames[i]))
+                .collect();
+            let visible = changes
+                .iter()
+                .filter(|(a, s)| *a > 3.0 && *s > 0.10)
+                .count();
+            if visible < 3 {
+                failures.push(format!(
+                    "{template}: attack at {:.2}s lacks sustained shape change: {changes:?}",
+                    attack as f64 / FPS as f64
+                ));
+            }
+            active_motion += response
+                .map(|i| change(&frames[i - 1], &frames[i]).0)
+                .sum::<f64>();
+        }
+        // Only the recorded spectrum may still be scrolling after a release.
+        if template != "spectral_relief" {
+            active_motion /= (ATTACKS.len() * RESPONSE_FRAMES) as f64;
+            let settled_motion = (6 * FPS + 1..7 * FPS)
+                .map(|i| change(&frames[i - 1], &frames[i]).0)
+                .sum::<f64>()
+                / (FPS - 1) as f64;
+            if settled_motion >= active_motion * 0.6 + 0.05 {
+                failures.push(format!(
+                    "{template}: still moving in silence: attack {active_motion:.3}, settled {settled_motion:.3}"
+                ));
+            }
+        }
+    }
+    ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires Metal, AVFoundation H.264/HEVC, FFmpeg and ffprobe"]

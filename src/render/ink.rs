@@ -622,7 +622,9 @@ mod tests {
         silence(&mut simulation, 0);
         let seed = read_state(&gpu, &simulation)?;
         assert!(state_values(&seed)
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|rgba| rgba[0] > 0.1));
         silence(&mut simulation, 1);
         assert_eq!(simulation.current(), 1);
