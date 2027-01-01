@@ -384,6 +384,7 @@ fn pass3_smooth(
         }
         frames.push(SmoothedFrame {
             dynamics: dynamics.sample(levels(frame)),
+            silent_spectrum: frame.fft_bins.iter().all(|&bin| bin == 0.0),
             fft_bins,
             bass,
             mid,
@@ -720,6 +721,7 @@ mod tests {
         let mut raw = fixture_frames(60);
         for (i, frame) in raw.iter_mut().enumerate() {
             let hot = f32::from(i == 10);
+            frame.fft_bins.fill(hot);
             frame.rms = hot * 0.5;
             frame.bass = hot;
             frame.sub_bass = 0.0;
@@ -738,6 +740,9 @@ mod tests {
         let slow = pass3_smooth(raw.clone(), &global, 30, 0.99);
         let direct = pass3_smooth(raw, &global, 30, 0.0);
         assert!(slow[10].rms < 0.02);
+        assert!(slow[9].fft_bins[0] > 0.0 && slow[11].fft_bins[0] > 0.0);
+        assert!(slow[9].silent_spectrum && slow[11].silent_spectrum);
+        assert!(!slow[10].silent_spectrum);
         assert!(slow[..10].iter().all(|f| f.dynamics == [0.0; 4]));
         let [bass, mid, high, level] = slow[10].dynamics;
         assert!(bass > 0.55 && level > 0.55 && mid < 0.01 && high == 0.0);

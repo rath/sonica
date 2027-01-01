@@ -257,6 +257,7 @@ mod tests {
             .map(|i| SmoothedFrame {
                 dynamics: [level; 4],
                 fft_bins: vec![],
+                silent_spectrum: level == 0.0,
                 bass: level,
                 mid: level,
                 high: level,

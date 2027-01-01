@@ -25,6 +25,8 @@ pub struct SmoothedFrame {
     pub dynamics: [f32; 4],
     /// FFT magnitude bins, smoothed and normalized (0.0-1.0)
     pub fft_bins: Vec<f32>,
+    /// True only when the original FFT window contained no spectral energy.
+    pub silent_spectrum: bool,
     /// Simplified 3-band energies for uniforms (0.0-1.0)
     pub bass: f32,
     pub mid: f32,

@@ -807,7 +807,7 @@ fn main() -> Result<()> {
     let mut encoder = Encoder::new(&gpu, &cli, input, reusable_output)?;
 
     let mut rhythm = Rhythm::new(&global.beat_times, cli.fps);
-    for (frame_idx, frame) in frames.into_iter().enumerate() {
+    for (frame_idx, mut frame) in frames.into_iter().enumerate() {
         // Advance to the correct template slot
         while current_slot_idx + 1 < slots.len() && frame_idx >= slots[current_slot_idx].end_frame {
             current_slot_idx += 1;
@@ -840,6 +840,12 @@ fn main() -> Result<()> {
             .write_buffer(&waveform_buffer, 0, bytemuck::cast_slice(&frame.waveform));
 
         if let Some(history) = &fft_history {
+            // The live FFT above retains bidirectional smoothing. Do not
+            // record its pre-echo in silent rows of the history texture.
+            // write_buffer has already copied the live bins into staging.
+            if frame.silent_spectrum {
+                frame.fft_bins.fill(0.0);
+            }
             history.write(&gpu.queue, frame_idx as u32, &frame.fft_bins)?;
         }
 
