@@ -1,0 +1,14 @@
+{
+  "name": "kinetic_poster",
+  "display_name": "Kinetic Poster",
+  "description": "Editorial typography with elastic audio-reactive title shapes and a shifting graphic composition",
+  "shaders": { "fragment": "main.wgsl" },
+  "scene": true,
+  "poster_text": true,
+  "palette": "ivory",
+  "default_effects": [],
+  "parameters": {
+    "motion": { "type": "float", "default": 1.0, "min": 0.0, "max": 2.0 },
+    "weight": { "type": "float", "default": 1.2, "min": 0.0, "max": 4.0 }
+  }
+}

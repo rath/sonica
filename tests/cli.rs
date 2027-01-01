@@ -72,6 +72,14 @@ fn malformed_parameters_and_nonfinite_sizes_fail_before_decoding() {
             vec!["audio.wav", "--subtitle-font-size", "NaN"],
             "must be finite",
         ),
+        (
+            vec!["audio.wav", "--palette", "not-a-palette"],
+            "Unknown palette",
+        ),
+        (
+            vec!["audio.wav", "--palette", "#ffffff,#gggggg,#000000"],
+            "Invalid palette color",
+        ),
     ] {
         let output = run(dir.path(), &args);
         let error = String::from_utf8_lossy(&output.stderr);

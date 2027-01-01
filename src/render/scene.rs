@@ -27,6 +27,22 @@ pub struct Palette {
 }
 
 impl Palette {
+    pub fn text_color(self) -> [u8; 4] {
+        let encode = |value: f32| {
+            let srgb = if value <= 0.0031308 {
+                value * 12.92
+            } else {
+                1.055 * value.powf(1.0 / 2.4) - 0.055
+            };
+            (srgb * 255.0).round() as u8
+        };
+        [
+            encode(self.colors[1][0]),
+            encode(self.colors[1][1]),
+            encode(self.colors[1][2]),
+            220,
+        ]
+    }
     pub fn parse(spec: &str) -> Result<Self> {
         let colors = match spec {
             "ivory" => ["#F3EFE6", "#192A3A", "#365BD8"],

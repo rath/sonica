@@ -73,6 +73,7 @@ pub struct RenderPipeline {
 pub struct TemplateInputs {
     pub fft_history: bool,
     pub scene: bool,
+    pub poster_text: bool,
 }
 
 impl RenderPipeline {
@@ -176,6 +177,18 @@ impl RenderPipeline {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
                         min_binding_size: wgpu::BufferSize::new(64),
+                    },
+                    count: None,
+                });
+            }
+            if inputs.poster_text {
+                entries.push(wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
                     count: None,
                 });

@@ -17,6 +17,9 @@ pub struct TemplateManifest {
     /// Opt in to the palette and musical motion uniform at binding 5.
     #[serde(default)]
     pub scene: bool,
+    /// Opt in to the title mask texture at binding 4.
+    #[serde(default)]
+    pub poster_text: bool,
     #[serde(default)]
     pub palette: Option<String>,
     #[serde(default)]

@@ -6,6 +6,13 @@ pub struct EmbeddedTemplate {
 pub fn embedded_templates() -> &'static [(&'static str, EmbeddedTemplate)] {
     &[
         (
+            "kinetic_poster",
+            EmbeddedTemplate {
+                manifest_json: include_str!("../../templates/kinetic_poster/manifest.json"),
+                fragment_wgsl: include_str!("../../templates/kinetic_poster/main.wgsl"),
+            },
+        ),
+        (
             "circular_spectrum",
             EmbeddedTemplate {
                 manifest_json: include_str!("../../templates/circular_spectrum/manifest.json"),
@@ -53,6 +60,7 @@ pub fn embedded_templates() -> &'static [(&'static str, EmbeddedTemplate)] {
 pub fn embedded_shared_shader(name: &str) -> Option<&'static str> {
     match name {
         "common.wgsl" => Some(include_str!("../../shaders/common.wgsl")),
+        "modern.wgsl" => Some(include_str!("../../shaders/modern.wgsl")),
         _ => None,
     }
 }

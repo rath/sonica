@@ -21,6 +21,7 @@ use render::frame::{self, TEXTURE_FORMAT};
 use render::gpu::GpuContext;
 use render::overlay::{OverlayBatch, OverlayRenderer};
 use render::pipeline::{FrameUniforms, RenderPipeline, TemplateInputs};
+use render::poster::PosterText;
 use render::postprocess::PostProcessChain;
 use render::scene::{Palette, SceneUniforms, VisualTimeline};
 use render::text::{load_font_from_url, TextOverlay};
@@ -190,6 +191,8 @@ struct TemplateSlot {
     name: String,
     end_frame: usize,
     palette: Palette,
+    poster_text: bool,
+    scene: bool,
 }
 
 fn main() -> Result<()> {
@@ -519,6 +522,18 @@ fn main() -> Result<()> {
         .then(|| FftHistory::new(&gpu.device, num_fft_bins as u32, cli.fps))
         .transpose()?;
 
+    let font_bytes = if let Some(ref font_url) = cli.font_url {
+        match load_font_from_url(font_url) {
+            Ok(bytes) => Some(bytes),
+            Err(err) => {
+                log::warn!("Failed to load font from URL: {}", err);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // Build per-template pipelines and bind groups, assigning frame ranges.
     let boundaries = timeline.boundaries(num_templates, cli.fps);
     let mut slots: Vec<TemplateSlot> = Vec::with_capacity(num_templates);
@@ -532,18 +547,35 @@ fn main() -> Result<()> {
         };
         let shader_src =
             loader::inject_params(&tmpl.fragment_shader, &tmpl.manifest, &param_overrides)?;
-        let pipeline = if tmpl.manifest.fft_history || tmpl.manifest.scene {
-            RenderPipeline::new_with_inputs(
+        let pipeline =
+            if tmpl.manifest.fft_history || tmpl.manifest.scene || tmpl.manifest.poster_text {
+                RenderPipeline::new_with_inputs(
+                    &gpu.device,
+                    &shader_src,
+                    postprocess.template_format(),
+                    TemplateInputs {
+                        fft_history: tmpl.manifest.fft_history,
+                        scene: tmpl.manifest.scene,
+                        poster_text: tmpl.manifest.poster_text,
+                    },
+                )?
+            } else {
+                RenderPipeline::new(&gpu.device, &shader_src, postprocess.template_format())?
+            };
+        let poster = if tmpl.manifest.poster_text {
+            let fallback = input.file_stem().unwrap_or_default().to_string_lossy();
+            Some(PosterText::new(
                 &gpu.device,
-                &shader_src,
-                postprocess.template_format(),
-                TemplateInputs {
-                    fft_history: tmpl.manifest.fft_history,
-                    scene: tmpl.manifest.scene,
-                },
-            )?
+                &gpu.queue,
+                cli.title.as_deref().unwrap_or(&fallback),
+                cli.font.as_deref(),
+                font_bytes.as_deref(),
+                cli.font_family.as_deref(),
+                cli.width,
+                cli.height,
+            )?)
         } else {
-            RenderPipeline::new(&gpu.device, &shader_src, postprocess.template_format())?
+            None
         };
         let mut entries = vec![
             wgpu::BindGroupEntry {
@@ -571,6 +603,12 @@ fn main() -> Result<()> {
             entries.push(wgpu::BindGroupEntry {
                 binding: 5,
                 resource: scene_buffer.as_entire_binding(),
+            });
+        }
+        if let Some(poster) = &poster {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(poster.view()),
             });
         }
         let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -608,22 +646,12 @@ fn main() -> Result<()> {
             name: tmpl.manifest.display_name.clone(),
             end_frame,
             palette,
+            poster_text: tmpl.manifest.poster_text,
+            scene: tmpl.manifest.scene,
         });
     }
 
     // 8. Text overlay
-    let font_bytes = if let Some(ref font_url) = cli.font_url {
-        match load_font_from_url(font_url) {
-            Ok(bytes) => Some(bytes),
-            Err(err) => {
-                log::warn!("Failed to load font from URL: {}", err);
-                None
-            }
-        }
-    } else {
-        None
-    };
-
     #[cfg(feature = "subtitles")]
     let subtitle_font_bytes = if let Some(ref font_url) = cli.subtitle_font_url {
         match load_font_from_url(font_url) {
@@ -771,7 +799,12 @@ fn main() -> Result<()> {
             slot.postprocess
                 .run_with_scene(commands, &gpu.queue, &uniforms, &scene, output);
             if let Some(pass) = &mut overlay_pass {
-                labels.compose(&mut batch, frame.time);
+                let color = if slot.scene {
+                    slot.palette.text_color()
+                } else {
+                    [255, 255, 255, 220]
+                };
+                labels.compose(&mut batch, frame.time, !slot.poster_text, color);
                 pass.draw(&gpu.device, &gpu.queue, commands, overlay, &mut batch)?;
             }
             Ok(())
@@ -809,14 +842,13 @@ impl FrameLabels<'_> {
         self.overlay.is_some()
     }
 
-    fn compose(&self, batch: &mut OverlayBatch, time: f32) {
+    fn compose(&self, batch: &mut OverlayBatch, time: f32, show_title: bool, color: [u8; 4]) {
         // Text overlay compositing
         if let Some(overlay) = self.overlay {
-            let color = [255u8, 255, 255, 220];
             let shorter = self.width.min(self.height) as f32;
             let margin = (shorter * 0.07) as u32;
 
-            if let Some(title) = self.title {
+            if let Some(title) = self.title.filter(|_| show_title) {
                 let tw = overlay.measure_width(title);
                 let tx = self.width.saturating_sub(margin).saturating_sub(tw);
                 let ty = margin;
@@ -897,6 +929,20 @@ mod tests {
         let mut cli = Cli::from_arg_matches(&matches).unwrap();
         apply_config(&mut cli, &matches, toml::from_str(config).unwrap());
         cli
+    }
+
+    #[test]
+    fn palette_and_seed_follow_explicit_cli_precedence() {
+        let config = "[visuals]\npalette='ivory'\nseed=42\n";
+        let cli = configured(
+            &["sonica", "audio.wav", "--palette", "dusk", "--seed", "0"],
+            config,
+        );
+        assert_eq!(cli.palette.as_deref(), Some("dusk"));
+        assert_eq!(cli.seed, 0);
+        let cli = configured(&["sonica", "audio.wav"], config);
+        assert_eq!(cli.palette.as_deref(), Some("ivory"));
+        assert_eq!(cli.seed, 42);
     }
 
     #[test]

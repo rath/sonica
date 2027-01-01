@@ -400,6 +400,7 @@ mod tests {
             default_effects: vec![],
             fft_history: false,
             scene: false,
+            poster_text: false,
             palette: None,
             parameters: parameters
                 .into_iter()

@@ -160,7 +160,7 @@ impl TextOverlay {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn composite_at(
+    pub(crate) fn composite_at(
         &self,
         batch: &mut OverlayBatch,
         width: u32,
@@ -249,7 +249,6 @@ impl TextOverlay {
 
     /// Actual bitmap extents relative to the pen origin, including bearings
     /// and accents. Subtitle validation uses these to reject clipped glyphs.
-    #[cfg(feature = "subtitles")]
     pub(crate) fn ink_bounds(&self, text: &str) -> Option<[i64; 4]> {
         let mut bounds: Option<[i64; 4]> = None;
         self.visit_glyphs(text, 0, 0, |[x, y], glyph| {
