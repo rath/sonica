@@ -91,32 +91,68 @@ fn download_model(filename: &str, dest: &Path) -> Result<()> {
         .send()
         .with_context(|| format!("Failed to download model file '{}' from HuggingFace", filename))?;
 
-    // hf-hub downloads to its own cache; copy to our cache location.
-    //
-    // The copy must be atomic: a process kill mid-copy (`std::fs::copy`
-    // directly onto the destination) previously left a truncated model that
-    // `cached_path.exists()` then trusts forever, with no way to recover
-    // besides manually deleting the cache.
+    // hf-hub downloads to its own cache. Use an independently owned staging
+    // file so concurrent first runs cannot truncate or rename each other's copy.
     if downloaded != dest {
-        let tmp_path = dest.with_extension(format!(
-            "{}.part",
-            dest.extension().unwrap_or_default().to_string_lossy()
-        ));
-        std::fs::copy(&downloaded, &tmp_path).with_context(|| {
-            format!(
-                "Failed to copy model from {} to {}",
-                downloaded.display(),
-                tmp_path.display()
-            )
-        })?;
-        std::fs::rename(&tmp_path, dest).with_context(|| {
-            format!(
-                "Failed to finalize model file {} -> {}",
-                tmp_path.display(),
-                dest.display()
-            )
-        })?;
+        publish_model(&downloaded, dest)?;
     }
 
     Ok(())
+}
+
+fn publish_model(source: &Path, destination: &Path) -> Result<()> {
+    let mut input = std::fs::File::open(source)
+        .with_context(|| format!("Cannot open downloaded model {}", source.display()))?;
+    crate::files::atomic_write(destination, |output| {
+        let copied = std::io::copy(&mut input, output)?;
+        anyhow::ensure!(copied > 0, "Downloaded model is empty: {}", source.display());
+        Ok(())
+    }).with_context(|| format!("Cannot publish model {}", destination.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn concurrent_model_copies_publish_complete_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let destination = dir.path().join("model.bin");
+        let source = dir.path().join("download.bin");
+        let contents = vec![42u8; 512 * 1024];
+        std::fs::write(&source, &contents)?;
+        let start = Arc::new(Barrier::new(8));
+        std::thread::scope(|scope| -> Result<()> {
+            let jobs: Vec<_> = (0..8).map(|_| {
+                let start = start.clone();
+                let source = &source;
+                let destination = &destination;
+                scope.spawn(move || {
+                    start.wait();
+                    publish_model(source, destination)
+                })
+            }).collect();
+            for job in jobs {
+                job.join().expect("model publisher panicked")?;
+            }
+            Ok(())
+        })?;
+        assert_eq!(std::fs::read(destination)?, contents);
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_download_preserves_existing_model() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("empty.bin");
+        let destination = dir.path().join("model.bin");
+        std::fs::write(&source, [])?;
+        std::fs::write(&destination, b"existing model")?;
+        assert!(publish_model(&source, &destination).is_err());
+        assert_eq!(std::fs::read(destination)?, b"existing model");
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+        Ok(())
+    }
 }
