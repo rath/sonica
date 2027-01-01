@@ -1,7 +1,7 @@
 use super::cue::SubtitleCue;
 use anyhow::{Context, Result};
-use std::path::Path;
 use std::io::Write;
+use std::path::Path;
 
 pub fn read_srt(path: &Path) -> Result<Vec<SubtitleCue>> {
     let content = std::fs::read_to_string(path)
@@ -46,7 +46,9 @@ fn parse_srt(content: &str) -> Result<Vec<SubtitleCue>> {
             // that cue's SRT index (hand-edited files sometimes lose the blank
             // separator between blocks), not caption text.
             if line.trim().chars().all(|c| c.is_ascii_digit())
-                && lines.get(index + 1).is_some_and(|next| next.contains("-->"))
+                && lines
+                    .get(index + 1)
+                    .is_some_and(|next| next.contains("-->"))
             {
                 break;
             }
@@ -140,7 +142,12 @@ fn parse_timestamp(value: &str) -> Result<f32> {
         anyhow::bail!("Invalid SRT timestamp: {value}");
     }
 
-    Ok((hours * 3600 + minutes * 60 + seconds) as f32 + millis as f32 / 1000.0)
+    let total_seconds = hours
+        .checked_mul(3600)
+        .and_then(|value| value.checked_add(minutes * 60))
+        .and_then(|value| value.checked_add(seconds))
+        .with_context(|| format!("SRT timestamp exceeds supported range: {value}"))?;
+    Ok(total_seconds as f32 + millis as f32 / 1000.0)
 }
 
 fn format_timestamp(seconds: f32) -> String {
@@ -206,6 +213,38 @@ mod tests {
     }
 
     #[test]
+    fn rejects_overflowing_timestamp_arithmetic() {
+        let overflowing_hours = format!("{}:00:00,000", u64::MAX);
+        assert!(parse_timestamp(&overflowing_hours).is_err());
+
+        // Multiplication still fits here, but adding the seconds does not.
+        let last_hour = u64::MAX / 3600;
+        let last_second = u64::MAX % 3600;
+        assert!(
+            parse_timestamp(&format!("{last_hour}:00:{last_second:02},000"))
+                .unwrap()
+                .is_finite()
+        );
+        assert!(parse_timestamp(&format!("{last_hour}:00:{:02},000", last_second + 1)).is_err());
+    }
+
+    #[test]
+    fn skips_overflowing_timestamp_block_without_losing_valid_cues() {
+        let input = format!(
+            "1\n{}:00:00,000 --> {}:00:01,000\nOverflow\n\n\
+             2\n00:00:04,000 --> 00:00:05,000\nGood\n",
+            u64::MAX,
+            u64::MAX,
+        );
+
+        let cues = parse_srt(&input).unwrap();
+
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].text, "Good");
+        assert_eq!((cues[0].start_time, cues[0].end_time), (4.0, 5.0));
+    }
+
+    #[test]
     fn skips_malformed_blocks_and_keeps_the_rest() {
         let input = concat!(
             "1\n00:00:03,000 --> 00:00:02,000\nReversed\n\n",
@@ -228,7 +267,11 @@ mod tests {
 
         let cues = parse_srt(input).unwrap();
 
-        assert_eq!(cues.len(), 2, "a whitespace-only separator must end a block: {cues:?}");
+        assert_eq!(
+            cues.len(),
+            2,
+            "a whitespace-only separator must end a block: {cues:?}"
+        );
         assert_eq!(cues[0].text, "hello");
         assert_eq!(cues[1].text, "world");
     }
