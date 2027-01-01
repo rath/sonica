@@ -13,11 +13,18 @@ const HOP_SIZE: usize = 1024;
 fn frame_count(samples: usize, sample_rate: u32, fps: u32) -> Result<usize> {
     anyhow::ensure!(sample_rate > 0 && fps > 0, "Invalid audio or video rate");
     let frames = (samples as u128 * u128::from(fps)).div_ceil(u128::from(sample_rate));
-    anyhow::ensure!(frames <= u128::from(u32::MAX), "Frame count exceeds shader index range");
+    anyhow::ensure!(
+        frames <= u128::from(u32::MAX),
+        "Frame count exceeds shader index range"
+    );
     Ok(frames as usize)
 }
 
-pub fn analyze(audio: &AudioData, fps: u32, smoothing: f32) -> Result<(GlobalAnalysis, Vec<SmoothedFrame>)> {
+pub fn analyze(
+    audio: &AudioData,
+    fps: u32,
+    smoothing: f32,
+) -> Result<(GlobalAnalysis, Vec<SmoothedFrame>)> {
     let samples = &audio.samples;
     let sr = audio.sample_rate;
     let total_frames = frame_count(samples.len(), sr, fps)?;
@@ -29,8 +36,11 @@ pub fn analyze(audio: &AudioData, fps: u32, smoothing: f32) -> Result<(GlobalAna
     log::info!("Pass 2: Per-frame FFT ({} frames)...", total_frames);
     let raw_frames = pass2_per_frame(samples, sr, fps, total_frames);
 
-    log::info!("Pass 3: Smoothing & normalization (smoothing={:.2})...", smoothing);
-    let smoothed = pass3_smooth(&raw_frames, &global, fps, duration, smoothing);
+    log::info!(
+        "Pass 3: Smoothing & normalization (smoothing={:.2})...",
+        smoothing
+    );
+    let smoothed = pass3_smooth(raw_frames, &global, fps, smoothing);
 
     Ok((global, smoothed))
 }
@@ -92,7 +102,9 @@ fn pass1_global(samples: &[f32], sample_rate: u32, duration: f32) -> GlobalAnaly
 
     log::info!(
         "Global: peak_rms={:.4}, beats={}, tempo={:.1} BPM",
-        peak_rms, beat_times.len(), tempo_bpm
+        peak_rms,
+        beat_times.len(),
+        tempo_bpm
     );
 
     GlobalAnalysis {
@@ -114,8 +126,8 @@ fn detect_beats(flux_values: &[(f32, f32)]) -> Vec<f32> {
     for i in 0..flux_values.len() {
         let start = i.saturating_sub(window);
         let end = (i + window + 1).min(flux_values.len());
-        let local_mean: f32 = flux_values[start..end].iter().map(|(_, f)| f).sum::<f32>()
-            / (end - start) as f32;
+        let local_mean: f32 =
+            flux_values[start..end].iter().map(|(_, f)| f).sum::<f32>() / (end - start) as f32;
 
         let threshold = local_mean * 1.5 + 0.01;
 
@@ -202,99 +214,98 @@ fn pass2_per_frame(
 
                 fft.process(fft_input);
 
-            let half = FFT_SIZE / 2;
-            let fft_bins: Vec<f32> = fft_input[..half].iter().map(|c| c.norm()).collect();
+                let half = FFT_SIZE / 2;
+                let fft_bins: Vec<f32> = fft_input[..half].iter().map(|c| c.norm()).collect();
 
-            // Band energies
-            let band_energy = |low_hz: f32, high_hz: f32| -> f32 {
-                let low_bin = (low_hz / freq_resolution) as usize;
-                let high_bin = ((high_hz / freq_resolution) as usize).min(half);
-                if low_bin >= high_bin {
-                    return 0.0;
+                // Band energies
+                let band_energy = |low_hz: f32, high_hz: f32| -> f32 {
+                    let low_bin = (low_hz / freq_resolution) as usize;
+                    let high_bin = ((high_hz / freq_resolution) as usize).min(half);
+                    if low_bin >= high_bin {
+                        return 0.0;
+                    }
+                    let sum: f32 = fft_bins[low_bin..high_bin].iter().map(|&x| x * x).sum();
+                    (sum / (high_bin - low_bin) as f32).sqrt()
+                };
+
+                let sub_bass = band_energy(20.0, 60.0);
+                let bass = band_energy(60.0, 250.0);
+                let low_mid = band_energy(250.0, 500.0);
+                let mid = band_energy(500.0, 2000.0);
+                let upper_mid = band_energy(2000.0, 4000.0);
+                let presence = band_energy(4000.0, 6000.0);
+                let brilliance = band_energy(6000.0, 20000.0);
+
+                // RMS
+                let frame_start = center.saturating_sub(samples_per_frame / 2);
+                let frame_end = (frame_start + samples_per_frame).min(samples.len());
+                let frame_samples = &samples[frame_start..frame_end];
+                let rms = if frame_samples.is_empty() {
+                    0.0
+                } else {
+                    (frame_samples.iter().map(|s| s * s).sum::<f32>() / frame_samples.len() as f32)
+                        .sqrt()
+                };
+
+                // Spectral centroid
+                let total_energy: f32 = fft_bins.iter().sum();
+                let spectral_centroid = if total_energy > 1e-10 {
+                    fft_bins
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &mag)| i as f32 * freq_resolution * mag)
+                        .sum::<f32>()
+                        / total_energy
+                } else {
+                    0.0
+                };
+
+                // Waveform samples for this frame (downsample to ~512 points).
+                // Min/max alternation keeps the envelope's peaks and troughs that
+                // naive left-in-each-bucket sampling aliases away; the count is
+                // unchanged so shaders need no adjustment.
+                let waveform_len = 512;
+                let waveform: Vec<f32> = if frame_samples.is_empty() {
+                    vec![0.0; 512]
+                } else {
+                    (0..waveform_len)
+                        .map(|i| {
+                            let bucket_start = i * frame_samples.len() / waveform_len;
+                            let bucket_end = ((i + 1) * frame_samples.len() / waveform_len)
+                                .max(bucket_start + 1)
+                                .min(frame_samples.len());
+                            let bucket = &frame_samples[bucket_start..bucket_end];
+                            if i % 2 == 0 {
+                                bucket.iter().copied().fold(f32::MIN, f32::max)
+                            } else {
+                                bucket.iter().copied().fold(f32::MAX, f32::min)
+                            }
+                        })
+                        .collect()
+                };
+
+                FrameFeatures {
+                    fft_bins,
+                    sub_bass,
+                    bass,
+                    low_mid,
+                    mid,
+                    upper_mid,
+                    presence,
+                    brilliance,
+                    rms,
+                    spectral_centroid,
+                    waveform,
                 }
-                let sum: f32 = fft_bins[low_bin..high_bin].iter().map(|&x| x * x).sum();
-                (sum / (high_bin - low_bin) as f32).sqrt()
-            };
-
-            let sub_bass = band_energy(20.0, 60.0);
-            let bass = band_energy(60.0, 250.0);
-            let low_mid = band_energy(250.0, 500.0);
-            let mid = band_energy(500.0, 2000.0);
-            let upper_mid = band_energy(2000.0, 4000.0);
-            let presence = band_energy(4000.0, 6000.0);
-            let brilliance = band_energy(6000.0, 20000.0);
-
-            // RMS
-            let frame_start = center.saturating_sub(samples_per_frame / 2);
-            let frame_end = (frame_start + samples_per_frame).min(samples.len());
-            let frame_samples = &samples[frame_start..frame_end];
-            let rms = if frame_samples.is_empty() {
-                0.0
-            } else {
-                (frame_samples.iter().map(|s| s * s).sum::<f32>() / frame_samples.len() as f32)
-                    .sqrt()
-            };
-
-            // Spectral centroid
-            let total_energy: f32 = fft_bins.iter().sum();
-            let spectral_centroid = if total_energy > 1e-10 {
-                fft_bins
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &mag)| i as f32 * freq_resolution * mag)
-                    .sum::<f32>()
-                    / total_energy
-            } else {
-                0.0
-            };
-
-            // Waveform samples for this frame (downsample to ~512 points).
-            // Min/max alternation keeps the envelope's peaks and troughs that
-            // naive left-in-each-bucket sampling aliases away; the count is
-            // unchanged so shaders need no adjustment.
-            let waveform_len = 512;
-            let waveform: Vec<f32> = if frame_samples.is_empty() {
-                vec![0.0; 512]
-            } else {
-                (0..waveform_len)
-                    .map(|i| {
-                        let bucket_start = i * frame_samples.len() / waveform_len;
-                        let bucket_end = ((i + 1) * frame_samples.len() / waveform_len)
-                            .max(bucket_start + 1)
-                            .min(frame_samples.len());
-                        let bucket = &frame_samples[bucket_start..bucket_end];
-                        if i % 2 == 0 {
-                            bucket.iter().copied().fold(f32::MIN, f32::max)
-                        } else {
-                            bucket.iter().copied().fold(f32::MAX, f32::min)
-                        }
-                    })
-                    .collect()
-            };
-
-            FrameFeatures {
-                fft_bins,
-                sub_bass,
-                bass,
-                low_mid,
-                mid,
-                upper_mid,
-                presence,
-                brilliance,
-                rms,
-                spectral_centroid,
-                waveform,
-            }
             },
         )
         .collect()
 }
 
 fn pass3_smooth(
-    raw: &[FrameFeatures],
+    mut raw: Vec<FrameFeatures>,
     global: &GlobalAnalysis,
     fps: u32,
-    _duration: f32,
     smoothing: f32,
 ) -> Vec<SmoothedFrame> {
     if raw.is_empty() {
@@ -304,211 +315,192 @@ fn pass3_smooth(
     let n = raw.len();
     let num_bins = raw[0].fft_bins.len();
 
-    // Compute spectral flux sequentially
-    let mut flux_values: Vec<f32> = vec![0.0; n];
+    // Compute flux before replacing any of the original magnitudes.
+    let mut flux_values = vec![0.0f32; n];
     for i in 1..n {
-        let flux: f32 = raw[i]
+        flux_values[i] = raw[i]
             .fft_bins
             .iter()
-            .zip(raw[i - 1].fft_bins.iter())
+            .zip(&raw[i - 1].fft_bins)
             .map(|(cur, prev)| (cur - prev).max(0.0))
             .sum();
-        flux_values[i] = flux;
     }
-
-    // Find peaks for normalization
-    let peak_rms = global.peak_rms.max(1e-10);
-    let peak_flux = flux_values.iter().copied().fold(0.0f32, f32::max).max(1e-10);
-    let max_centroid = raw
+    let peak_flux = flux_values
         .iter()
-        .map(|f| f.spectral_centroid)
+        .copied()
         .fold(0.0f32, f32::max)
         .max(1e-10);
-
-    // Find peak per FFT bin for normalization
+    let max_centroid = raw
+        .iter()
+        .map(|frame| frame.spectral_centroid)
+        .fold(0.0f32, f32::max)
+        .max(1e-10);
     let mut peak_bins = vec![1e-10f32; num_bins];
-    for frame in raw {
-        for (i, &val) in frame.fft_bins.iter().enumerate() {
-            peak_bins[i] = peak_bins[i].max(val);
+    for frame in &raw {
+        for (peak, &value) in peak_bins.iter_mut().zip(&frame.fft_bins) {
+            *peak = peak.max(value);
         }
     }
 
-    // Bidirectional EMA smoothing
-    let alpha = 1.0 - smoothing; // smoothing=0.85 → alpha=0.15 (default behavior)
-
-    // Forward pass
-    let mut forward_bins: Vec<Vec<f32>> = vec![vec![0.0; num_bins]; n];
-    let mut forward_rms = vec![0.0f32; n];
-    let mut forward_bass = vec![0.0f32; n];
-    let mut forward_mid = vec![0.0f32; n];
-    let mut forward_high = vec![0.0f32; n];
-
-    forward_bins[0] = raw[0].fft_bins.clone();
-    forward_rms[0] = raw[0].rms;
-    forward_bass[0] = raw[0].sub_bass + raw[0].bass;
-    forward_mid[0] = raw[0].low_mid + raw[0].mid;
-    forward_high[0] = raw[0].upper_mid + raw[0].presence + raw[0].brilliance;
-
-    for i in 1..n {
-        let (previous_rows, current_rows) = forward_bins.split_at_mut(i);
-        let previous = &previous_rows[i - 1];
-        let current = &mut current_rows[0];
-        for ((output, &input), &previous_value) in current
-            .iter_mut()
-            .zip(&raw[i].fft_bins)
-            .zip(previous)
-        {
-            *output = alpha * input + (1.0 - alpha) * previous_value;
-        }
-        forward_rms[i] = alpha * raw[i].rms + (1.0 - alpha) * forward_rms[i - 1];
-        let bass_val = raw[i].sub_bass + raw[i].bass;
-        let mid_val = raw[i].low_mid + raw[i].mid;
-        let high_val = raw[i].upper_mid + raw[i].presence + raw[i].brilliance;
-        forward_bass[i] = alpha * bass_val + (1.0 - alpha) * forward_bass[i - 1];
-        forward_mid[i] = alpha * mid_val + (1.0 - alpha) * forward_mid[i - 1];
-        forward_high[i] = alpha * high_val + (1.0 - alpha) * forward_high[i - 1];
-    }
-
-    // Backward pass
-    let mut backward_bins: Vec<Vec<f32>> = vec![vec![0.0; num_bins]; n];
-    let mut backward_rms = vec![0.0f32; n];
-    let mut backward_bass = vec![0.0f32; n];
-    let mut backward_mid = vec![0.0f32; n];
-    let mut backward_high = vec![0.0f32; n];
-
-    backward_bins[n - 1] = raw[n - 1].fft_bins.clone();
-    backward_rms[n - 1] = raw[n - 1].rms;
-    backward_bass[n - 1] = raw[n - 1].sub_bass + raw[n - 1].bass;
-    backward_mid[n - 1] = raw[n - 1].low_mid + raw[n - 1].mid;
-    backward_high[n - 1] = raw[n - 1].upper_mid + raw[n - 1].presence + raw[n - 1].brilliance;
-
-    for i in (0..n - 1).rev() {
-        let (current_rows, following_rows) = backward_bins.split_at_mut(i + 1);
-        let current = &mut current_rows[i];
-        let following = &following_rows[0];
-        for ((output, &input), &following_value) in current
-            .iter_mut()
-            .zip(&raw[i].fft_bins)
-            .zip(following)
-        {
-            *output = alpha * input + (1.0 - alpha) * following_value;
-        }
-        backward_rms[i] = alpha * raw[i].rms + (1.0 - alpha) * backward_rms[i + 1];
-        let bass_val = raw[i].sub_bass + raw[i].bass;
-        let mid_val = raw[i].low_mid + raw[i].mid;
-        let high_val = raw[i].upper_mid + raw[i].presence + raw[i].brilliance;
-        backward_bass[i] = alpha * bass_val + (1.0 - alpha) * backward_bass[i + 1];
-        backward_mid[i] = alpha * mid_val + (1.0 - alpha) * backward_mid[i + 1];
-        backward_high[i] = alpha * high_val + (1.0 - alpha) * backward_high[i + 1];
-    }
-
-    // Peak values for band normalization
-    let peak_bass = forward_bass.iter().copied().fold(0.0f32, f32::max).max(1e-10);
-    let peak_mid = forward_mid.iter().copied().fold(0.0f32, f32::max).max(1e-10);
-    let peak_high = forward_high.iter().copied().fold(0.0f32, f32::max).max(1e-10);
-
-    // Beat tracking
-    let beat_decay = 0.9f32.powf(1.0 / fps as f32 * 10.0); // ~100ms decay
-
+    let alpha = 1.0 - smoothing;
+    let history = 1.0 - alpha;
+    let beat_decay = 0.9f32.powf(1.0 / fps as f32 * 10.0);
     let mut beat_intensity = 0.0f32;
+    let mut beats = BeatTracker::new(&global.beat_times, fps);
     let mut frames: Vec<SmoothedFrame> = Vec::with_capacity(n);
+    let mut previous_levels = levels(&raw[0]);
+    let mut peak_levels = [global.peak_rms.max(1e-10), 1e-10, 1e-10, 1e-10];
 
-    for i in 0..n {
+    // Store forward values directly in the final frames. Only the original
+    // FFT and the forward/output FFT need whole-track storage; waveforms move
+    // into their output frames without a second allocation.
+    for (i, frame) in raw.iter_mut().enumerate() {
+        let mut fft_bins = frame.fft_bins.clone();
+        if let Some(previous) = frames.last() {
+            for (value, &previous_value) in fft_bins.iter_mut().zip(&previous.fft_bins) {
+                *value = alpha * *value + history * previous_value;
+            }
+            for (previous, current) in previous_levels.iter_mut().zip(levels(frame)) {
+                *previous = alpha * current + history * *previous;
+            }
+        }
+        // RMS retains the global-window normalization. Band normalization
+        // uses forward peaks, matching the original bidirectional pipeline.
+        for (peak, &value) in peak_levels[1..].iter_mut().zip(&previous_levels[1..]) {
+            *peak = peak.max(value);
+        }
+        let [rms, bass, mid, high] = previous_levels;
         let time = i as f32 / fps as f32;
-
-        // Check if this frame is on a beat
-        let is_beat = global.beat_times.iter().any(|&bt| {
-            let frame_time = time;
-            (frame_time - bt).abs() < 0.5 / fps as f32
-        });
-
+        let (is_beat, beat_phase) = beats.sample(time);
         if is_beat {
             beat_intensity = 1.0;
         } else {
             beat_intensity *= beat_decay;
         }
-
-        // Beat phase
-        let beat_phase = compute_beat_phase(time, &global.beat_times);
-
-        // Average forward + backward, then normalize
-        let smoothed_bins: Vec<f32> = (0..num_bins)
-            .map(|j| {
-                let avg = (forward_bins[i][j] + backward_bins[i][j]) * 0.5;
-                (avg / peak_bins[j]).min(1.0)
-            })
-            .collect();
-
-        let rms = ((forward_rms[i] + backward_rms[i]) * 0.5 / peak_rms).min(1.0);
-        let bass = ((forward_bass[i] + backward_bass[i]) * 0.5 / peak_bass).min(1.0);
-        let mid = ((forward_mid[i] + backward_mid[i]) * 0.5 / peak_mid).min(1.0);
-        let high = ((forward_high[i] + backward_high[i]) * 0.5 / peak_high).min(1.0);
-
-        let spectral_centroid = (raw[i].spectral_centroid / max_centroid).min(1.0);
-        let spectral_flux = (flux_values[i] / peak_flux).min(1.0);
-
         frames.push(SmoothedFrame {
-            fft_bins: smoothed_bins,
+            fft_bins,
             bass,
             mid,
             high,
             rms,
-            spectral_centroid,
-            spectral_flux,
+            spectral_centroid: (frame.spectral_centroid / max_centroid).min(1.0),
+            spectral_flux: (flux_values[i] / peak_flux).min(1.0),
             beat_intensity,
             beat_phase,
             is_beat,
-            waveform: raw[i].waveform.clone(),
+            waveform: std::mem::take(&mut frame.waveform),
             time,
         });
     }
 
+    // A reverse traversal needs just the next frame's backward state. Merge
+    // it into each forward frame in place, then release that original FFT.
+    let mut backward_bins = Vec::new();
+    let mut backward_levels = [0.0; 4];
+    for (frame, original) in frames.iter_mut().zip(raw).rev() {
+        if backward_bins.is_empty() {
+            backward_levels = levels(&original);
+            backward_bins = original.fft_bins;
+        } else {
+            for (backward, current) in backward_levels.iter_mut().zip(levels(&original)) {
+                *backward = alpha * current + history * *backward;
+            }
+            for (backward, &current) in backward_bins.iter_mut().zip(&original.fft_bins) {
+                *backward = alpha * current + history * *backward;
+            }
+        }
+        for ((value, &backward), &peak) in frame
+            .fft_bins
+            .iter_mut()
+            .zip(&backward_bins)
+            .zip(&peak_bins)
+        {
+            *value = ((*value + backward) * 0.5 / peak).min(1.0);
+        }
+        for ((value, backward), peak) in [
+            &mut frame.rms,
+            &mut frame.bass,
+            &mut frame.mid,
+            &mut frame.high,
+        ]
+        .into_iter()
+        .zip(backward_levels)
+        .zip(peak_levels)
+        {
+            *value = ((*value + backward) * 0.5 / peak).min(1.0);
+        }
+    }
     frames
 }
 
-fn compute_beat_phase(time: f32, beat_times: &[f32]) -> f32 {
-    if beat_times.is_empty() {
-        return 0.0;
-    }
+/// RMS followed by the three band groups consumed by frame uniforms.
+fn levels(frame: &FrameFeatures) -> [f32; 4] {
+    [
+        frame.rms,
+        frame.sub_bass + frame.bass,
+        frame.low_mid + frame.mid,
+        frame.upper_mid + frame.presence + frame.brilliance,
+    ]
+}
 
-    // Find surrounding beats
-    let idx = beat_times.partition_point(|&bt| bt <= time);
+/// Frame times arrive in order, so the surrounding beat interval only moves
+/// forward. The adjacent beats are also sufficient for the half-frame onset
+/// test, even when several beats fall between two low-frame-rate samples.
+struct BeatTracker<'a> {
+    times: &'a [f32],
+    next: usize,
+    half_frame: f32,
+}
 
-    if idx == 0 {
-        // Before first beat
-        if beat_times[0] > 0.0 {
-            return (time / beat_times[0]).min(1.0);
+impl<'a> BeatTracker<'a> {
+    fn new(times: &'a [f32], fps: u32) -> Self {
+        Self {
+            times,
+            next: 0,
+            half_frame: 0.5 / fps as f32,
         }
-        return 0.0;
     }
 
-    if idx >= beat_times.len() {
-        // After last beat
-        return 1.0;
-    }
-
-    let prev = beat_times[idx - 1];
-    let next = beat_times[idx];
-    let interval = next - prev;
-
-    if interval > 0.0 {
-        (time - prev) / interval
-    } else {
-        0.0
+    fn sample(&mut self, time: f32) -> (bool, f32) {
+        while self.next < self.times.len() && self.times[self.next] <= time {
+            self.next += 1;
+        }
+        let neighbors = self.next.saturating_sub(1)..(self.next + 1).min(self.times.len());
+        let is_beat = self.times[neighbors]
+            .iter()
+            .any(|&beat| (time - beat).abs() < self.half_frame);
+        let phase = if self.times.is_empty() {
+            0.0
+        } else if self.next == 0 {
+            if self.times[0] > 0.0 {
+                (time / self.times[0]).min(1.0)
+            } else {
+                0.0
+            }
+        } else if self.next == self.times.len() {
+            1.0
+        } else {
+            let previous = self.times[self.next - 1];
+            let interval = self.times[self.next] - previous;
+            if interval > 0.0 {
+                (time - previous) / interval
+            } else {
+                0.0
+            }
+        };
+        (is_beat, phase)
     }
 }
 
 fn hann_window(size: usize) -> Vec<f32> {
     (0..size)
-        .map(|i| {
-            0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (size - 1) as f32).cos())
-        })
+        .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (size - 1) as f32).cos()))
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::frame_count;
+    use super::*;
 
     #[test]
     fn count_frames_at_exact_and_partial_intervals() {
@@ -520,5 +512,172 @@ mod tests {
         assert_eq!(frame_count(44_100 * 3600 + 1, 44_100, 59).unwrap(), 212_401);
         assert!(frame_count(1, 0, 30).is_err());
         assert!(frame_count(usize::MAX, 1, 2).is_err());
+    }
+
+    fn fixture_frames(count: usize) -> Vec<FrameFeatures> {
+        (0..count)
+            .map(|i| {
+                let level = ((i * 17 + 3) % 19) as f32 / 19.0;
+                FrameFeatures {
+                    fft_bins: vec![0.0, level, level * level, 1.0 - level],
+                    rms: level,
+                    sub_bass: level * 0.4,
+                    bass: level * 0.6,
+                    low_mid: level * level * 0.3,
+                    mid: level * level * 0.7,
+                    upper_mid: (1.0 - level) * 0.3,
+                    presence: (1.0 - level) * 0.2,
+                    brilliance: (1.0 - level) * 0.5,
+                    spectral_centroid: 1000.0 * (level + 1.0),
+                    waveform: vec![-level, level],
+                }
+            })
+            .collect()
+    }
+
+    fn reference_directions(values: &[f32], smoothing: f32) -> (Vec<f32>, Vec<f32>) {
+        let alpha = 1.0 - smoothing;
+        let history = 1.0 - alpha;
+        let mut forward = values.to_vec();
+        let mut backward = values.to_vec();
+        for i in 1..values.len() {
+            forward[i] = alpha * values[i] + history * forward[i - 1];
+        }
+        for i in (0..values.len().saturating_sub(1)).rev() {
+            backward[i] = alpha * values[i] + history * backward[i + 1];
+        }
+        (forward, backward)
+    }
+
+    fn assert_close(actual: f32, expected: f32) {
+        assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn smoothing_matches_independent_scalar_passes_and_moves_waveforms() {
+        let global = GlobalAnalysis {
+            duration: 1.0,
+            peak_rms: 0.7,
+            beat_times: Vec::new(),
+            tempo_bpm: 120.0,
+        };
+        for count in [1, 2, 31] {
+            for smoothing in [0.0, 0.15, 0.85, 0.99] {
+                let raw = fixture_frames(count);
+                let waveform_ptrs: Vec<_> =
+                    raw.iter().map(|frame| frame.waveform.as_ptr()).collect();
+                let original = raw.clone();
+                let actual = pass3_smooth(raw, &global, 30, smoothing);
+                assert_eq!(actual.len(), count);
+                for (i, frame) in actual.iter().enumerate() {
+                    assert_eq!(frame.waveform.as_ptr(), waveform_ptrs[i]);
+                    assert_eq!(frame.waveform, original[i].waveform);
+                    assert_eq!(frame.time, i as f32 / 30.0);
+                    assert!(!frame.is_beat);
+                    assert_eq!(frame.beat_intensity, 0.0);
+                    assert_eq!(frame.beat_phase, 0.0);
+                }
+                for bin in 0..original[0].fft_bins.len() {
+                    let values: Vec<_> = original.iter().map(|frame| frame.fft_bins[bin]).collect();
+                    let peak = values.iter().copied().fold(1e-10, f32::max);
+                    let (forward, backward) = reference_directions(&values, smoothing);
+                    for i in 0..count {
+                        assert_close(
+                            actual[i].fft_bins[bin],
+                            ((forward[i] + backward[i]) * 0.5 / peak).min(1.0),
+                        );
+                    }
+                }
+                for band in 0..4 {
+                    let values: Vec<_> = original.iter().map(|frame| levels(frame)[band]).collect();
+                    let (forward, backward) = reference_directions(&values, smoothing);
+                    let peak = if band == 0 {
+                        global.peak_rms
+                    } else {
+                        forward.iter().copied().fold(1e-10, f32::max)
+                    };
+                    for i in 0..count {
+                        let frame = &actual[i];
+                        let observed = [frame.rms, frame.bass, frame.mid, frame.high][band];
+                        assert_close(observed, ((forward[i] + backward[i]) * 0.5 / peak).min(1.0));
+                    }
+                }
+                let peak_centroid = original
+                    .iter()
+                    .map(|frame| frame.spectral_centroid)
+                    .fold(1e-10, f32::max);
+                let mut flux = vec![0.0; count];
+                for i in 1..count {
+                    flux[i] = original[i]
+                        .fft_bins
+                        .iter()
+                        .zip(&original[i - 1].fft_bins)
+                        .map(|(a, b)| (a - b).max(0.0))
+                        .sum();
+                }
+                let peak_flux = flux.iter().copied().fold(1e-10, f32::max);
+                for i in 0..count {
+                    assert_close(
+                        actual[i].spectral_centroid,
+                        original[i].spectral_centroid / peak_centroid,
+                    );
+                    assert_close(actual[i].spectral_flux, flux[i] / peak_flux);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn beat_cursor_matches_full_search_at_boundaries_and_skipped_intervals() {
+        for times in [
+            vec![],
+            vec![0.0],
+            vec![0.0625, 0.125, 0.25, 0.25, 0.5, 0.8, 1.9],
+        ] {
+            for fps in [1, 8, 30, 59, 1000] {
+                let mut tracker = BeatTracker::new(&times, fps);
+                for frame in 0..=fps * 3 {
+                    let time = frame as f32 / fps as f32;
+                    let (is_beat, phase) = tracker.sample(time);
+                    let expected = times
+                        .iter()
+                        .any(|&beat| (time - beat).abs() < 0.5 / fps as f32);
+                    assert_eq!(is_beat, expected, "time={time}, fps={fps}");
+                    let next = times.partition_point(|&beat| beat <= time);
+                    let expected_phase = if times.is_empty() {
+                        0.0
+                    } else if next == 0 {
+                        time / times[0]
+                    } else if next == times.len() {
+                        1.0
+                    } else {
+                        (time - times[next - 1]) / (times[next] - times[next - 1])
+                    };
+                    assert_close(phase, expected_phase);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn silence_and_short_audio_stay_finite() {
+        for samples in [Vec::new(), vec![0.0], vec![0.0; 48_000]] {
+            let audio = AudioData {
+                samples,
+                sample_rate: 48_000,
+            };
+            let (_, frames) = analyze(&audio, 30, 0.85).unwrap();
+            assert_eq!(
+                frames.len(),
+                frame_count(audio.samples.len(), 48_000, 30).unwrap()
+            );
+            for frame in frames {
+                assert_eq!(frame.rms, 0.0);
+                assert_eq!(frame.spectral_flux, 0.0);
+                assert_eq!(frame.spectral_centroid, 0.0);
+                assert!(frame.fft_bins.iter().all(|&value| value == 0.0));
+                assert!(frame.waveform.iter().all(|&value| value == 0.0));
+            }
+        }
     }
 }
