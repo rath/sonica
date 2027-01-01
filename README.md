@@ -1,8 +1,67 @@
 # Sonica
 
-GPU-accelerated audio visualizer video generator.
+Sonica turns an audio file into an MP4 with GPU-rendered visuals and the original
+soundtrack. Choose a template, tune its palette and effects, and render in
+landscape, portrait or square format.
 
-Takes an audio file, runs FFT analysis, renders visualizations with GPU shaders, and outputs an MP4 video with the original audio. Any resolution, any aspect ratio — landscape, portrait, square.
+## Template previews
+
+Each screenshot shows the same recording at 3.9 seconds. Pass the name below
+an image to `-t` to try that template.
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/previews/ink_flow.webp" alt="Marbled ribbons of cobalt and dark ink flowing over ivory paper"><br>
+      <code>ink_flow</code>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/previews/living_membrane.webp" alt="A suspended coral membrane folding against a dark background"><br>
+      <code>living_membrane</code>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/previews/spectral_relief.webp" alt="Blue and graphite contours tracing a relief of the recent spectrum"><br>
+      <code>spectral_relief</code>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/previews/granular_sculpture.webp" alt="A rose-colored mound with bright grains scattering from its ridges"><br>
+      <code>granular_sculpture</code>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/previews/kinetic_poster.webp" alt="Korean and Latin poster lettering above an orange disk and thin orbit"><br>
+      <code>kinetic_poster</code>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/previews/refractive_object.webp" alt="A translucent sea-green glass form bending the studio lights"><br>
+      <code>refractive_object</code>
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary>Render these six looks with your own audio</summary>
+
+Use a Korean font for the poster. The example uses Apple SD Gothic Neo on
+macOS. Replace the font path if you use a different system.
+
+```sh
+sonica audio.wav -t ink_flow -o ink.mp4
+sonica audio.wav -t living_membrane --effects glass:0.4 -o membrane.mp4
+sonica audio.wav -t spectral_relief --palette ivory -o relief.mp4
+sonica audio.wav -t granular_sculpture --effects print_texture:0.25 -o sand.mp4
+sonica audio.wav -t kinetic_poster --palette ember --title "소리의 형태
+SONICA" --font /System/Library/Fonts/AppleSDGothicNeo.ttc -o poster.mp4
+sonica audio.wav -t refractive_object --effects soft_diffusion:0.35 -o glass.mp4
+```
+
+The source videos used `--width 1280 --height 720 --fps 30 --crf 16 --seed 7`.
+The line break in the poster title is intentional.
+
+</details>
 
 ## Requirements
 
@@ -172,38 +231,91 @@ persistent simulations.
 
 ### Classic templates
 
-### circular_spectrum
-Radial spectrum analyzer with beat-reactive radius
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/previews/frequency_bars.webp" alt="Colored vertical equalizer bars"><br>
+      <code>frequency_bars</code>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/previews/waveform_scope.webp" alt="Glowing waveform across an oscilloscope grid"><br>
+      <code>waveform_scope</code>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/previews/circular_spectrum.webp" alt="Spectrum bars around a multicolored ring"><br>
+      <code>circular_spectrum</code>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/previews/spectrogram.webp" alt="Scrolling purple frequency heatmap"><br>
+      <code>spectrogram</code>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/previews/particle_burst.webp" alt="Spiral of bright particles against a dark field"><br>
+      <code>particle_burst</code>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/previews/kaleidoscope.webp" alt="Radially repeated green and gold facets"><br>
+      <code>kaleidoscope</code>
+    </td>
+  </tr>
+</table>
 
-https://github.com/user-attachments/assets/f4806740-7ca4-4bef-be9d-2cb1ddf34fef
-
-### particle_burst
-Beat-driven particle system
-
-https://github.com/user-attachments/assets/89f9a6b8-d322-4a01-b180-4b04c06015d7
-
-### waveform_scope
-PCM waveform oscilloscope with glow
-
-### frequency_bars
-Classic equalizer bars with log frequency mapping
-
-### kaleidoscope
-Audio-reactive fractal kaleidoscope
-
-### spectrogram
-Scrolling time-frequency heatmap with retained FFT history. The newest frame is
-at the right edge. `--param scroll_speed=1.0` shows five seconds; lower values
-show a longer window, up to fifty seconds at 0.1. History uses a bounded GPU
+The `spectrogram` template retains FFT history in a scrolling time-frequency
+heatmap. The newest frame is at the right edge. `--param scroll_speed=1.0`
+shows five seconds. Lower values show a longer window, up to fifty seconds
+at 0.1. History uses a bounded GPU
 texture (at most 8192 frames), so high frame rates may shorten the visible window.
 Spectrum frequency axes use the decoded audio sample rate.
 
-### all
-Cycle through all templates. Cuts start from equal divisions and move slightly toward nearby energy changes or onsets. Silent inputs keep even divisions. Clips with fewer frames than templates show the first templates in catalog order.
+<details>
+<summary>Watch the original circular spectrum and particle burst demos</summary>
+
+**Circular spectrum**
+
+https://github.com/user-attachments/assets/f4806740-7ca4-4bef-be9d-2cb1ddf34fef
+
+**Particle burst**
+
+https://github.com/user-attachments/assets/89f9a6b8-d322-4a01-b180-4b04c06015d7
+
+</details>
+
+### Cycling through templates
+
+Use `-t all` to cycle through all templates. Cuts start from equal divisions and move slightly toward nearby energy changes or onsets. Silent inputs keep even divisions. Clips with fewer frames than templates show the first templates in catalog order.
 
 ## Effects
 
-Post-processing effects can be combined with `--effects`:
+Compare the same frame of `-t circular_spectrum` with three presets and
+an unprocessed reference. The glass example uses triple strength to make
+the refraction easier to see in a still frame.
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/previews/preset-none.webp" alt="Unprocessed circular spectrum with sharp rainbow bars"><br>
+      <code>--effects none</code>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/previews/preset-paper.webp" alt="Cobalt and ivory print on a dark blue background"><br>
+      <code>--effects paper</code>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/previews/preset-glass.webp" alt="The same spectrum refracted through a curved surface"><br>
+      <code>--effects glass:3</code>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/previews/preset-echo.webp" alt="Fading traces extending behind the moving spectrum bars"><br>
+      <code>--effects echo</code>
+    </td>
+  </tr>
+</table>
+
+Combine individual effects in the order you want them applied.
 
 ```bash
 # Single effect
