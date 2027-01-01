@@ -1,7 +1,7 @@
 {
   "name": "living_membrane",
   "display_name": "Living Membrane",
-  "description": "A suspended silk-like membrane with audio-driven tension and fine surface folds",
+  "description": "Sound sends traveling waves through a twisting satin ribbon",
   "shaders": { "fragment": "main.wgsl" },
   "scene": true,
   "palette": "dusk",

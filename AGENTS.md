@@ -80,17 +80,18 @@ Bindings 0–2 are always present. A manifest can enable additional resources.
   row `frame % textureDimensions(history).y` is the current frame. Only rows
   at or before the current frame and within the ring capacity are valid.
 - `"poster_text": true` supplies a single-channel R8Unorm mask at binding 4 and consumes the title.
-- `"scene": true` enables `SceneUniforms` at binding 5. It carries three linear colors, the seed and four motion values.
+- `"scene": true` enables the 96-byte `SceneUniforms` at binding 5. The first 64 bytes hold three linear colors, the seed and the original motion values. Append `rhythm` and `dynamics` as two vec4s for onset timing and fast band levels.
 - Poster and ink inputs include a linear clamp-to-edge sampler at binding 6.
 - `"simulation": "ink"` supplies the current Rgba16Float pigment state at binding 7.
   The 60 Hz simulation interpolates inputs at each fixed tick and swaps two bounded textures.
-  Use the current view even when a frame records zero or several ticks.
+  Use the current view even when a frame records zero or several ticks. The first tick seeds a stroke and the simulation holds its state during sustained silence.
 
 See `docs/visuals.md` for recipes, parameter ranges and shader authoring details.
 
 `FrameUniforms` remains 64 bytes. Its final float is now `sample_rate`, the
 sample rate of the decoded PCM; map FFT bins using its Nyquist frequency.
-The history ring is updated even while another template is active.
+The history ring is updated even while another template is active. Empty
+FFT windows write zero rows to prevent pre-echo from bidirectional smoothing.
 
 The vertex shader uses a fullscreen triangle trick: `draw(0..3, 0..1)` with no vertex buffer, vertex positions computed from `vertex_index`.
 
@@ -104,12 +105,12 @@ The vertex shader uses a fullscreen triangle trick: `draw(0..3, 0..1)` with no v
 | `spectrogram` | Scrolling time-frequency heatmap |
 | `particle_burst` | Procedural particles driven by beats |
 | `kaleidoscope` | Audio-reactive fractal patterns |
-| `spectral_relief` | Topographic contours from FFT history |
-| `living_membrane` | Procedural folds and beat-driven ripples |
-| `refractive_object` | Glass sculpture with a procedural studio environment |
-| `granular_sculpture` | Procedural sand relief and dispersed grains |
-| `kinetic_poster` | Animated title mask with input filename fallback |
-| `ink_flow` | Persistent marbling with audio-driven currents |
+| `spectral_relief` | Foreground crests and receding ridges from FFT history |
+| `living_membrane` | Twisting ribbon with analytic gradients and traveling waves |
+| `refractive_object` | Deforming glass ring with entry and exit refraction |
+| `granular_sculpture` | Separating dunes and procedural arcs of grains |
+| `kinetic_poster` | Animated type and print layers with input filename fallback |
+| `ink_flow` | Persistent pigments with outward pressure and delayed return flow |
 
 ## Post-Processing Effects
 
@@ -145,10 +146,14 @@ chain keep independent floating-point histories. Overlay labels are drawn last.
 - RMS, spectral centroid, waveform samples (downsampled to 512)
 
 ### Pass 3 — Smoothing & Normalization
+- Fast bass, mid, high and RMS envelopes from raw levels with 36 ms attack and 115 ms release
 - Bidirectional EMA (forward + backward, zero phase delay)
 - All values normalized to 0.0–1.0 using global peaks
 - Beat intensity: 1.0 on onset → exponential decay
 - Beat phase: 0.0–1.0 within current beat interval
+
+During rendering, `Rhythm` evaluates the original onset timestamps. It supplies
+45 ms and 140 ms pulse peaks, a level-driven clock and a smooth onset count.
 
 ## Subtitle System (Optional Feature)
 

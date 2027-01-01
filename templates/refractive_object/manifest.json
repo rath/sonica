@@ -1,7 +1,7 @@
 {
   "name": "refractive_object",
   "display_name": "Refractive Object",
-  "description": "A softly deformed glass sculpture with procedural refraction and studio reflections",
+  "description": "A rotating glass ring opens with the bass and refracts studio lights",
   "shaders": { "fragment": "main.wgsl" },
   "scene": true,
   "palette": "lagoon",

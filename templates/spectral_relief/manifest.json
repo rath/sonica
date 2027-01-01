@@ -1,7 +1,7 @@
 {
   "name": "spectral_relief",
   "display_name": "Spectral Relief",
-  "description": "Retained sound spectra form a softly lit topographic relief with fine ink contours",
+  "description": "Live ridges rise with each attack and recede into the recorded spectrum",
   "shaders": { "fragment": "main.wgsl" },
   "fft_history": true,
   "scene": true,

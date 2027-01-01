@@ -7,10 +7,10 @@ slower energy changes control different parts of the image.
 ## Recipes
 
 ```sh
-# Draw contour lines over recent frequency history.
+# Raise a foreground ridge above the recent spectrum.
 sonica audio.wav -t spectral_relief --palette ivory --param contours=24,relief=0.8
 
-# A dark, soft membrane with a small optical finish.
+# Twist a satin ribbon against a dark background.
 sonica audio.wav -t living_membrane --palette dusk --effects glass:0.4
 
 # Give the title its own layout, using the usual font options.
@@ -48,10 +48,12 @@ by the supported range in parentheses.
 | `granular_sculpture` | ember | `grain_density=155` (50–260), `sculpture_scale=1` (0.6–1.2), `dispersion=0.55` (0–1) |
 | `refractive_object` | lagoon | `ior=1.45` (1.05–1.8), `deformation=0.55` (0–1), `dispersion=0.25` (0–1) |
 
-`contours` and `folds` take integers. In `kinetic_poster`, `weight` expands
-the rasterized strokes. With `motion=0`, the template remains still. Effects
-and overlays can still change over time. Choose a font with glyphs for the
-title via `--font`, `--font-family` or `--font-url`.
+`contours` and `folds` take integers. In `kinetic_poster`, `weight` sets the
+base expansion of the rasterized strokes. Attacks can increase the expansion
+up to four mask pixels. A weight of zero keeps the original strokes. With
+`motion=0`, the layout and type stay still. Effects and overlays can still
+change over time. Choose a font with glyphs for the title via `--font`,
+`--font-family` or `--font-url`.
 
 ## Color and timing
 
@@ -59,6 +61,19 @@ title via `--font`, `--font-family` or `--font-url`.
 comma-separated `#RRGGBB` colors. Their order is background, foreground,
 accent. Inputs are sRGB and shader values are linear RGB. The `[visuals]`
 configuration table accepts `palette` and `seed`. Command-line values win.
+
+The six templates use two responses to each detected onset. A fast pulse
+peaks after 45 ms. A second pulse peaks after 140 ms, so the far edge of
+a surface can react after the near edge. Both use the audio timestamp,
+even when it falls between video frames. The strongest overlapping pulse
+wins in each channel.
+
+Fast bass, mid, high and RMS envelopes come from the analysis window before
+bidirectional smoothing. They use a 36 ms attack and a 115 ms release.
+An energy floor limits the response to leakage in quiet bands. Sustained
+sound advances the motion even between onsets. Once the envelopes and
+onset tails settle in silence, motion stops. Spectrum history can continue
+to scroll until older audio has left the frame.
 
 The visual timeline derives a 1.5-second bidirectional energy envelope,
 integrated motion time, approximate section progress, and cumulative beat
@@ -85,7 +100,7 @@ baseline group-0 bindings. Extra resources come from the manifest.
 | 2 | Read-only waveform storage | Always |
 | 3 | Unfilterable R32Float FFT-history texture | `"fft_history": true` |
 | 4 | R8Unorm title mask | `"poster_text": true` |
-| 5 | 64-byte `SceneUniforms` uniform | `"scene": true` |
+| 5 | 96-byte `SceneUniforms` uniform | `"scene": true` |
 | 6 | Linear clamp-to-edge sampler | `"poster_text": true` or `"simulation": "ink"` |
 | 7 | Current Rgba16Float pigment state | `"simulation": "ink"` |
 
@@ -97,12 +112,20 @@ by the fragment shader.
 
 ```wgsl
 struct SceneUniforms {
-    background: vec4<f32>, // rgb: linear color; w: mixed integer seed
+    background: vec4<f32>, // linear RGB and mixed integer seed
     foreground: vec4<f32>,
     accent: vec4<f32>,
     motion: vec4<f32>, // slow energy, integrated time, section phase, beats
+    rhythm: vec4<f32>, // impact, delayed pulse, level-driven time, smooth onset count
+    dynamics: vec4<f32>, // fast bass, mid, high and RMS envelopes
 };
 ```
+
+The first 64 bytes retain their original offsets. Existing shaders that
+declare only that prefix still work. Use `rhythm.z` to advance a phase
+at 1.85 times the fast RMS envelope per second. Use `rhythm.w` for travel
+that advances by one unit per onset without an abrupt step. The original
+`motion.y` clock maintains a minimum speed in silence.
 
 `"palette": "ivory"` in a manifest supplies a default that `--palette` can
 override. Template parameters remain compile-time constants injected from
@@ -111,15 +134,21 @@ the manifest before pipeline creation.
 FFT-history columns hold bins and rows form a frame-indexed ring. Sample
 only rows that have been written and are still retained. The requested
 history is bounded by the texture capacity, especially at very high fps.
+If the original FFT window was silent, the recorded row stays empty even
+when smoothing pulls a nearby sound into the live spectrum.
+`spectral_relief` concentrates recent spectra near the foreground. A live
+crest rises on impact and a second swell travels through the older rows.
 
 ## Persistent state and approximations
 
 `ink_flow` maintains pigment concentration in two floating-point textures,
 with semi-Lagrangian advection through an analytic velocity field, diffusion,
 injection and decay. The longest grid side is at most 768 pixels. The first
-frame seeds a stroke. Subsequent updates run at 60 Hz. Each tick interpolates
+frame seeds a stroke. A pressure pulse pushes pigment outward before the
+delayed current draws it back. Updates run at 60 Hz. Each tick interpolates
 the audio and motion inputs at its own time between output frames. Frames
-above 60 fps can reuse the last pigment state. A frame discontinuity or
+above 60 fps can reuse the last pigment state. When both ends of an interval
+are at rest, the simulation holds its last texture. A frame discontinuity or
 rate change seeds a fresh stroke. The velocity field is prescribed, so the
 simulation does not solve the full fluid equations.
 
@@ -130,10 +159,13 @@ Each cut invalidates the previous history, as does a timeline discontinuity.
 The poster title is part of the scene. Corner labels and subtitles are drawn
 after the chain and stay out of the history.
 
-`granular_sculpture` shades a procedural grain field without tracking
-individual particles. `living_membrane` uses an analytic surface.
-`refractive_object` uses a bounded distance field and approximates reflection
-and refraction with a procedural studio environment. Custom compute shaders
+`granular_sculpture` separates two dunes and sends grains along curved
+paths between them. The trajectories are procedural. A dispersion of zero
+disables the sprays and edge erosion. `living_membrane` uses a twisting
+ribbon with analytic surface gradients. In `refractive_object`, bass opens
+a glass ring. Two bounded ray marches find entry and exit surfaces for
+refraction through the ring. A procedural studio supplies the lighting,
+and multiple internal reflections are approximated. Custom compute shaders
 remain unsupported.
 
 `soft_diffusion` extracts highlights and blurs them with two separable passes
@@ -152,6 +184,8 @@ cargo fmt --all -- --check
 GPU tests cover effect pixels, independent temporal occurrences, resets,
 decay, text-mask coverage and fixed-step integration. The CLI tests decode
 lossless RGB video to check seed reproducibility and palette overrides.
+The thumbnail regression renders three bursts separated by silence at
+160×96 and checks changes in spatial contrast as well as brightness.
 Review output after MP4 compression as well as raw frames, in portrait and landscape, with quiet
 sections, dense audio, and subtitles. Fine texture should not produce
 unintentional flicker or overwhelm a foreground title.
