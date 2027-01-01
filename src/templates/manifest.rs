@@ -20,6 +20,9 @@ pub struct TemplateManifest {
     /// Opt in to the title mask texture at binding 4.
     #[serde(default)]
     pub poster_text: bool,
+    /// Persistent state at binding 7 and a linear sampler at binding 6.
+    #[serde(default)]
+    pub simulation: Option<SimulationKind>,
     #[serde(default)]
     pub palette: Option<String>,
     #[serde(default)]
@@ -30,6 +33,12 @@ pub struct TemplateManifest {
     /// fine but used defaults forever. Loaded templates warn on these.
     #[serde(flatten)]
     pub unknown: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SimulationKind {
+    Ink,
 }
 
 #[derive(Debug, Deserialize)]

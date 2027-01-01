@@ -401,6 +401,7 @@ mod tests {
             fft_history: false,
             scene: false,
             poster_text: false,
+            simulation: None,
             palette: None,
             parameters: parameters
                 .into_iter()

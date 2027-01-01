@@ -1,6 +1,7 @@
 // #import "modern.wgsl"
 
 @group(0) @binding(4) var poster_text: texture_2d<f32>;
+@group(0) @binding(6) var linear_sampler: sampler;
 
 // The guard band belongs to the mask, so samples outside the title always
 // remain transparent instead of repeating the last glyph at an edge.
@@ -8,16 +9,7 @@ fn poster_coverage(uv: vec2<f32>) -> f32 {
     if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
         return 0.0;
     }
-    let dimensions = vec2<i32>(textureDimensions(poster_text));
-    let pixel = uv * vec2<f32>(dimensions) - 0.5;
-    let base = vec2<i32>(floor(pixel));
-    let weight = fract(pixel);
-    let edge = dimensions - vec2<i32>(1);
-    let a = textureLoad(poster_text, clamp(base, vec2<i32>(0), edge), 0).r;
-    let b = textureLoad(poster_text, clamp(base + vec2<i32>(1, 0), vec2<i32>(0), edge), 0).r;
-    let c = textureLoad(poster_text, clamp(base + vec2<i32>(0, 1), vec2<i32>(0), edge), 0).r;
-    let d = textureLoad(poster_text, clamp(base + vec2<i32>(1), vec2<i32>(0), edge), 0).r;
-    return mix(mix(a, b, weight.x), mix(c, d, weight.x), weight.y);
+    return textureSampleLevel(poster_text, linear_sampler, uv, 0.0).r;
 }
 
 fn poster_rect(uv: vec2<f32>, low: vec2<f32>, high: vec2<f32>) -> f32 {

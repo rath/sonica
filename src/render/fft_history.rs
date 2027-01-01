@@ -87,7 +87,7 @@ mod tests {
     use crate::render::{
         frame,
         gpu::GpuContext,
-        pipeline::{FrameUniforms, RenderPipeline},
+        pipeline::{FrameUniforms, RenderPipeline, TemplateInputs},
     };
     use crate::templates::{embedded, loader, manifest::TemplateManifest};
     use wgpu::util::DeviceExt;
@@ -134,8 +134,15 @@ mod tests {
             .into_iter()
             .collect(),
         )?;
-        let pipeline =
-            RenderPipeline::new_with_history(device, &source, frame::TEXTURE_FORMAT, true)?;
+        let pipeline = RenderPipeline::new(
+            device,
+            &source,
+            frame::TEXTURE_FORMAT,
+            TemplateInputs {
+                fft_history: true,
+                ..Default::default()
+            },
+        )?;
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("history_test_uniforms"),
             contents: bytemuck::bytes_of(&FrameUniforms {

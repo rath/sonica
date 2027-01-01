@@ -19,6 +19,7 @@ use encode::Encoder;
 use render::fft_history::FftHistory;
 use render::frame::{self, TEXTURE_FORMAT};
 use render::gpu::GpuContext;
+use render::ink::InkSimulation;
 use render::overlay::{OverlayBatch, OverlayRenderer};
 use render::pipeline::{FrameUniforms, RenderPipeline, TemplateInputs};
 use render::poster::PosterText;
@@ -186,7 +187,8 @@ fn resolved_effects<'a>(requested: &'a [String], defaults: &'a [String]) -> &'a 
 
 struct TemplateSlot {
     pipeline: RenderPipeline,
-    bind_group: wgpu::BindGroup,
+    bind_groups: Vec<wgpu::BindGroup>,
+    simulation: Option<InkSimulation>,
     postprocess: PostProcessChain,
     name: String,
     end_frame: usize,
@@ -547,21 +549,18 @@ fn main() -> Result<()> {
         };
         let shader_src =
             loader::inject_params(&tmpl.fragment_shader, &tmpl.manifest, &param_overrides)?;
-        let pipeline =
-            if tmpl.manifest.fft_history || tmpl.manifest.scene || tmpl.manifest.poster_text {
-                RenderPipeline::new_with_inputs(
-                    &gpu.device,
-                    &shader_src,
-                    postprocess.template_format(),
-                    TemplateInputs {
-                        fft_history: tmpl.manifest.fft_history,
-                        scene: tmpl.manifest.scene,
-                        poster_text: tmpl.manifest.poster_text,
-                    },
-                )?
-            } else {
-                RenderPipeline::new(&gpu.device, &shader_src, postprocess.template_format())?
-            };
+        let inputs = TemplateInputs {
+            fft_history: tmpl.manifest.fft_history,
+            scene: tmpl.manifest.scene,
+            poster_text: tmpl.manifest.poster_text,
+            simulation: tmpl.manifest.simulation.is_some(),
+        };
+        let pipeline = RenderPipeline::new(
+            &gpu.device,
+            &shader_src,
+            postprocess.template_format(),
+            inputs,
+        )?;
         let poster = if tmpl.manifest.poster_text {
             let fallback = input.file_stem().unwrap_or_default().to_string_lossy();
             Some(PosterText::new(
@@ -611,11 +610,52 @@ fn main() -> Result<()> {
                 resource: wgpu::BindingResource::TextureView(poster.view()),
             });
         }
-        let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("main_bind_group"),
-            layout: &pipeline.bind_group_layout,
-            entries: &entries,
+        let sampler = (inputs.simulation || inputs.poster_text).then(|| {
+            gpu.device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("template_linear"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            })
         });
+        if let Some(sampler) = &sampler {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            });
+        }
+        let simulation = tmpl
+            .manifest
+            .simulation
+            .map(|kind| match kind {
+                templates::manifest::SimulationKind::Ink => {
+                    InkSimulation::new(&gpu.device, cli.width, cli.height)
+                }
+            })
+            .transpose()?;
+        let make_group = |state: Option<&wgpu::TextureView>| {
+            let mut entries = entries.clone();
+            if let Some(view) = state {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(view),
+                });
+            }
+            gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("main_bind_group"),
+                layout: &pipeline.bind_group_layout,
+                entries: &entries,
+            })
+        };
+        let bind_groups = if let Some(simulation) = &simulation {
+            simulation
+                .views()
+                .iter()
+                .map(|view| make_group(Some(view)))
+                .collect()
+        } else {
+            vec![make_group(None)]
+        };
         log::info!(
             "Template {} effects: {:?}",
             tmpl.manifest.display_name,
@@ -641,7 +681,8 @@ fn main() -> Result<()> {
 
         slots.push(TemplateSlot {
             pipeline,
-            bind_group,
+            bind_groups,
+            simulation,
             postprocess,
             name: tmpl.manifest.display_name.clone(),
             end_frame,
@@ -789,12 +830,16 @@ fn main() -> Result<()> {
         }
 
         encoder.render(&gpu, |commands, output, overlay| {
+            if let Some(simulation) = &mut slot.simulation {
+                simulation.advance(commands, &gpu.queue, &uniforms, &scene);
+            }
+            let state_index = slot.simulation.as_ref().map_or(0, InkSimulation::current);
             frame::draw_fullscreen(
                 commands,
                 "template",
                 slot.postprocess.template_target(output),
                 &slot.pipeline.pipeline,
-                &slot.bind_group,
+                &slot.bind_groups[state_index],
             );
             slot.postprocess
                 .run_with_scene(commands, &gpu.queue, &uniforms, &scene, output);

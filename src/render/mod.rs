@@ -1,5 +1,6 @@
 pub mod frame;
 pub mod gpu;
+pub mod ink;
 pub mod overlay;
 pub mod pipeline;
 pub mod poster;

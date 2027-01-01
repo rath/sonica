@@ -1,0 +1,14 @@
+{
+  "name": "ink_flow",
+  "display_name": "Ink Flow",
+  "description": "Persistent pigments advect, diffuse and fold into a slowly evolving mineral print",
+  "shaders": { "fragment": "main.wgsl" },
+  "scene": true,
+  "simulation": "ink",
+  "palette": "ivory",
+  "default_effects": [],
+  "parameters": {
+    "density": { "type": "float", "default": 1.5, "min": 0.2, "max": 4.0 },
+    "relief": { "type": "float", "default": 0.5, "min": 0.0, "max": 1.5 }
+  }
+}

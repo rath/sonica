@@ -74,35 +74,11 @@ pub struct TemplateInputs {
     pub fft_history: bool,
     pub scene: bool,
     pub poster_text: bool,
+    pub simulation: bool,
 }
 
 impl RenderPipeline {
     pub fn new(
-        device: &wgpu::Device,
-        shader_source: &str,
-        texture_format: wgpu::TextureFormat,
-    ) -> Result<Self> {
-        Self::new_with_history(device, shader_source, texture_format, false)
-    }
-
-    pub fn new_with_history(
-        device: &wgpu::Device,
-        shader_source: &str,
-        texture_format: wgpu::TextureFormat,
-        fft_history: bool,
-    ) -> Result<Self> {
-        Self::new_with_inputs(
-            device,
-            shader_source,
-            texture_format,
-            TemplateInputs {
-                fft_history,
-                ..Default::default()
-            },
-        )
-    }
-
-    pub fn new_with_inputs(
         device: &wgpu::Device,
         shader_source: &str,
         texture_format: wgpu::TextureFormat,
@@ -184,6 +160,26 @@ impl RenderPipeline {
             if inputs.poster_text {
                 entries.push(wgpu::BindGroupLayoutEntry {
                     binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                });
+            }
+            if inputs.simulation || inputs.poster_text {
+                entries.push(wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                });
+            }
+            if inputs.simulation {
+                entries.push(wgpu::BindGroupLayoutEntry {
+                    binding: 7,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
@@ -294,7 +290,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(low, high, 0.0, 1.0);
 }
 "#;
-            let pipeline = RenderPipeline::new(&device, &source, frame::TEXTURE_FORMAT)?;
+            let pipeline =
+                RenderPipeline::new(&device, &source, frame::TEXTURE_FORMAT, Default::default())?;
             for sample_rate in [16000.0f32, 22050.0, 44100.0, 48000.0, 96000.0] {
                 let bins: Vec<f32> = (0..1024)
                     .map(|index| {

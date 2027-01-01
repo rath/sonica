@@ -6,6 +6,13 @@ pub struct EmbeddedTemplate {
 pub fn embedded_templates() -> &'static [(&'static str, EmbeddedTemplate)] {
     &[
         (
+            "ink_flow",
+            EmbeddedTemplate {
+                manifest_json: include_str!("../../templates/ink_flow/manifest.json"),
+                fragment_wgsl: include_str!("../../templates/ink_flow/main.wgsl"),
+            },
+        ),
+        (
             "kinetic_poster",
             EmbeddedTemplate {
                 manifest_json: include_str!("../../templates/kinetic_poster/manifest.json"),
