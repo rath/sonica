@@ -1,5 +1,6 @@
 use anyhow::Result;
 use clap::Parser;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// Shown at the bottom of `--help`. Kept task-shaped: each line is a job
@@ -167,7 +168,7 @@ pub struct Cli {
     #[arg(long, help_heading = "Subtitles")]
     pub subtitle_lang: Option<String>,
 
-    /// Subtitle font size in pixels (scale this with --height)
+    /// Subtitle font size in pixels, up to 1024 (scale this with --height)
     #[arg(long, default_value_t = 48.0, help_heading = "Subtitles")]
     pub subtitle_font_size: f32,
 
@@ -247,6 +248,15 @@ pub struct Cli {
 }
 
 impl Cli {
+    pub fn parameter_overrides(&self) -> Result<HashMap<String, String>> {
+        self.params.iter().map(|spec| {
+            let (key, value) = spec.split_once('=')
+                .filter(|(key, value)| !key.trim().is_empty() && !value.trim().is_empty())
+                .ok_or_else(|| anyhow::anyhow!("Invalid --param '{spec}': expected KEY=VALUE"))?;
+            Ok((key.trim().to_owned(), value.trim().to_owned()))
+        }).collect()
+    }
+
     pub fn native_codec(&self) -> bool {
         matches!(self.codec.as_str(), "h264_avfoundation" | "hevc_avfoundation")
     }
@@ -324,8 +334,11 @@ pub fn validate(cli: &Cli) -> Result<()> {
             cli.crf
         );
     }
-    if cli.subtitle_font_size <= 0.0 {
-        anyhow::bail!("--subtitle-font-size must be positive, got {}", cli.subtitle_font_size);
+    if !cli.subtitle_font_size.is_finite()
+        || cli.subtitle_font_size <= 0.0
+        || cli.subtitle_font_size > 1024.0
+    {
+        anyhow::bail!("--subtitle-font-size must be finite and within 0 < size <= 1024 pixels, got {}", cli.subtitle_font_size);
     }
     if cli.subtitle_max_chars == 0 {
         anyhow::bail!("--subtitle-max-chars must be at least 1 character per line");
@@ -416,5 +429,26 @@ mod tests {
     fn rejects_zero_subtitle_knobs() {
         assert!(validate(&cli_from(&["sonica", "t", "--subtitle-font-size", "0"])).is_err());
         assert!(validate(&cli_from(&["sonica", "t", "--subtitle-max-chars", "0"])).is_err());
+    }
+
+    #[test]
+    fn rejects_nonfinite_and_excessive_font_sizes() {
+        for value in ["NaN", "inf", "-inf", "1025", "1e20"] {
+            let arg = format!("--subtitle-font-size={value}");
+            assert!(validate(&cli_from(&["sonica", "t", &arg])).is_err(), "{value}");
+        }
+        validate(&cli_from(&["sonica", "t", "--subtitle-font-size", "1024"])).unwrap();
+    }
+
+    #[test]
+    fn parameter_syntax_is_checked_without_discarding_mistakes() {
+        for value in ["bar_count", "", "=2", "bar_count=", " = "] {
+            let cli = cli_from(&["sonica", "t", "--param", value]);
+            assert!(cli.parameter_overrides().is_err(), "{value:?}");
+        }
+        let cli = cli_from(&["sonica", "t", "--param", "bar_count=64,mirror=false"]);
+        let values = cli.parameter_overrides().unwrap();
+        assert_eq!(values["bar_count"], "64");
+        assert_eq!(values["mirror"], "false");
     }
 }

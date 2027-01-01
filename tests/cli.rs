@@ -30,3 +30,20 @@ fn output_collisions_fail_before_decoding_and_preserve_sources() {
         assert_eq!(fs::read(dir.path().join("captions.srt")).unwrap(), b"original captions");
     }
 }
+
+#[test]
+fn malformed_parameters_and_nonfinite_sizes_fail_before_decoding() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("config.toml"), "").unwrap();
+    fs::write(dir.path().join("audio.wav"), b"not a valid recording").unwrap();
+    for (args, expected) in [
+        (vec!["audio.wav", "--param", "bar_count"], "expected KEY=VALUE"),
+        (vec!["audio.wav", "--subtitle-font-size", "NaN"], "must be finite"),
+    ] {
+        let output = run(dir.path(), &args);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains("Decoding audio"), "{error}");
+    }
+}

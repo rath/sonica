@@ -12,7 +12,6 @@ use anyhow::{Context, Result};
 use clap::parser::ValueSource;
 use clap::{ ArgMatches, CommandFactory, FromArgMatches };
 use indicatif::{ProgressBar, ProgressStyle};
-use std::collections::HashMap;
 
 use cli::Cli;
 use render::gpu::GpuContext;
@@ -79,6 +78,85 @@ fn effects_long_help() -> String {
     help
 }
 
+fn apply_config(cli: &mut Cli, matches: &ArgMatches, cfg: config::Config) {
+    // Config values apply only to flags the user did not pass explicitly;
+    // comparing against hardcoded defaults would override an explicit
+    // `--width 1920` whenever the config sets 1280.
+    if !from_command_line(matches, "width") {
+        cli.width = cfg.output.width;
+    }
+    if !from_command_line(matches, "height") {
+        cli.height = cfg.output.height;
+    }
+    if !from_command_line(matches, "fps") {
+        cli.fps = cfg.output.fps;
+    }
+    if !from_command_line(matches, "codec") {
+        cli.codec = cfg.output.codec;
+    }
+    if !from_command_line(matches, "crf") && !cli.native_codec() {
+        cli.crf = cfg.output.crf;
+    }
+    if !from_command_line(matches, "smoothing") {
+        cli.smoothing = cfg.audio.smoothing;
+    }
+    if !from_command_line(matches, "effects") && !cfg.effects.is_empty() {
+        cli.effects = cfg.effects;
+    }
+    if !["font", "font_url", "font_family"].iter().any(|key| from_command_line(matches, key)) {
+        cli.font = cfg.output.font;
+        cli.font_url = cfg.output.font_url;
+        cli.font_family = cfg.output.font_family;
+    }
+    if !from_command_line(matches, "whisper_model") {
+        cli.whisper_model = cfg.subtitle.whisper_model;
+    }
+    if !from_command_line(matches, "subtitle_lang") {
+        cli.subtitle_lang = cfg.subtitle.language;
+    }
+    if !from_command_line(matches, "subtitle_font_size") {
+        cli.subtitle_font_size = cfg.subtitle.font_size;
+    }
+    if !from_command_line(matches, "subtitle_max_chars") {
+        cli.subtitle_max_chars = cfg.subtitle.max_chars_per_line;
+    }
+    if !from_command_line(matches, "subtitle_gap") {
+        cli.subtitle_gap = cfg.subtitle.gap;
+    }
+    if !from_command_line(matches, "subtitle_min_duration") {
+        cli.subtitle_min_duration = cfg.subtitle.min_duration;
+    }
+    if !["subtitle_font", "subtitle_font_url", "subtitle_font_family"].iter().any(|key| from_command_line(matches, key)) {
+        cli.subtitle_font = cfg.subtitle.font;
+        cli.subtitle_font_url = cfg.subtitle.font_url;
+        cli.subtitle_font_family = cfg.subtitle.font_family;
+    }
+    if !from_command_line(matches, "subtitle_background_opacity") {
+        cli.subtitle_background_opacity = cfg.subtitle.background_opacity;
+    }
+    if !from_command_line(matches, "subtitle_dim_opacity") {
+        cli.subtitle_dim_opacity = cfg.subtitle.dim_opacity;
+    }
+    if !from_command_line(matches, "subtitle_text_color") {
+        cli.subtitle_text_color = cfg.subtitle.text_color;
+    }
+    if !from_command_line(matches, "subtitle_highlight_color") {
+        cli.subtitle_highlight_color = cfg.subtitle.highlight_color;
+    }
+    if !from_command_line(matches, "subtitle_outline_color") {
+        cli.subtitle_outline_color = cfg.subtitle.outline_color;
+    }
+    if !from_command_line(matches, "subtitle_outline_width") {
+        cli.subtitle_outline_width = cfg.subtitle.outline_width;
+    }
+    if !from_command_line(matches, "subtitle_margin_bottom") {
+        cli.subtitle_margin_bottom = cfg.subtitle.margin_bottom;
+    }
+    if !from_command_line(matches, "no_subtitle_karaoke") && !cfg.subtitle.karaoke {
+        cli.no_subtitle_karaoke = true;
+    }
+}
+
 struct TemplateSlot {
     pipeline: RenderPipeline,
     bind_group: wgpu::BindGroup,
@@ -130,90 +208,7 @@ fn main() -> Result<()> {
         })?;
         log::info!("Loaded config from {}", path.display());
 
-        // Config values apply only to flags the user did not pass explicitly;
-        // comparing against hardcoded defaults would override an explicit
-        // `--width 1920` whenever the config sets 1280.
-        if !from_command_line(&matches, "width") {
-            cli.width = cfg.output.width;
-        }
-        if !from_command_line(&matches, "height") {
-            cli.height = cfg.output.height;
-        }
-        if !from_command_line(&matches, "fps") {
-            cli.fps = cfg.output.fps;
-        }
-        if !from_command_line(&matches, "codec") {
-            cli.codec = cfg.output.codec;
-        }
-        if !from_command_line(&matches, "crf") && !cli.native_codec() {
-            cli.crf = cfg.output.crf;
-        }
-        if !from_command_line(&matches, "smoothing") {
-            cli.smoothing = cfg.audio.smoothing;
-        }
-        if !from_command_line(&matches, "effects") && !cfg.effects.is_empty() {
-            cli.effects = cfg.effects;
-        }
-        if !from_command_line(&matches, "font") {
-            cli.font = cfg.output.font;
-        }
-        if !from_command_line(&matches, "font_url") {
-            cli.font_url = cfg.output.font_url;
-        }
-        if !from_command_line(&matches, "font_family") {
-            cli.font_family = cfg.output.font_family;
-        }
-        if !from_command_line(&matches, "whisper_model") {
-            cli.whisper_model = cfg.subtitle.whisper_model;
-        }
-        if !from_command_line(&matches, "subtitle_lang") {
-            cli.subtitle_lang = cfg.subtitle.language;
-        }
-        if !from_command_line(&matches, "subtitle_font_size") {
-            cli.subtitle_font_size = cfg.subtitle.font_size;
-        }
-        if !from_command_line(&matches, "subtitle_max_chars") {
-            cli.subtitle_max_chars = cfg.subtitle.max_chars_per_line;
-        }
-        if !from_command_line(&matches, "subtitle_gap") {
-            cli.subtitle_gap = cfg.subtitle.gap;
-        }
-        if !from_command_line(&matches, "subtitle_min_duration") {
-            cli.subtitle_min_duration = cfg.subtitle.min_duration;
-        }
-        if !from_command_line(&matches, "subtitle_font") {
-            cli.subtitle_font = cfg.subtitle.font;
-        }
-        if !from_command_line(&matches, "subtitle_font_url") {
-            cli.subtitle_font_url = cfg.subtitle.font_url;
-        }
-        if !from_command_line(&matches, "subtitle_font_family") {
-            cli.subtitle_font_family = cfg.subtitle.font_family;
-        }
-        if !from_command_line(&matches, "subtitle_background_opacity") {
-            cli.subtitle_background_opacity = cfg.subtitle.background_opacity;
-        }
-        if !from_command_line(&matches, "subtitle_dim_opacity") {
-            cli.subtitle_dim_opacity = cfg.subtitle.dim_opacity;
-        }
-        if !from_command_line(&matches, "subtitle_text_color") {
-            cli.subtitle_text_color = cfg.subtitle.text_color;
-        }
-        if !from_command_line(&matches, "subtitle_highlight_color") {
-            cli.subtitle_highlight_color = cfg.subtitle.highlight_color;
-        }
-        if !from_command_line(&matches, "subtitle_outline_color") {
-            cli.subtitle_outline_color = cfg.subtitle.outline_color;
-        }
-        if !from_command_line(&matches, "subtitle_outline_width") {
-            cli.subtitle_outline_width = cfg.subtitle.outline_width;
-        }
-        if !from_command_line(&matches, "subtitle_margin_bottom") {
-            cli.subtitle_margin_bottom = cfg.subtitle.margin_bottom;
-        }
-        if !from_command_line(&matches, "no_subtitle_karaoke") && !cfg.subtitle.karaoke {
-            cli.no_subtitle_karaoke = true;
-        }
+        apply_config(&mut cli, &matches, cfg);
     }
 
     // List templates mode. Prints the name you pass to -t, not the manifest's
@@ -249,6 +244,7 @@ fn main() -> Result<()> {
     // Fail on unknown effect names now rather than warning mid-render and
     // producing a video that is silently missing the effect.
     render::postprocess::validate_effects(&cli.effects)?;
+    let param_overrides = cli.parameter_overrides()?;
 
     let input = cli.input.as_ref().context("Input audio file is required")?;
     if !input.exists() {
@@ -447,18 +443,6 @@ fn main() -> Result<()> {
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-
-    // 6. Parse template parameter overrides
-    let param_overrides: HashMap<String, String> = cli
-        .params
-        .iter()
-        .filter_map(|s| {
-            let mut parts = s.splitn(2, '=');
-            let key = parts.next()?.to_string();
-            let val = parts.next()?.to_string();
-            Some((key, val))
-        })
-        .collect();
 
     // 7. Build per-template pipelines and bind groups, assign frame ranges
     let num_templates = template_names.len().min(total_frames);
@@ -758,5 +742,41 @@ fn build_uniforms(
         mid: frame.mid,
         high: frame.high,
         _padding: 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn configured(args: &[&str], config: &str) -> Cli {
+        let matches = Cli::command().try_get_matches_from(args).unwrap();
+        let mut cli = Cli::from_arg_matches(&matches).unwrap();
+        apply_config(&mut cli, &matches, toml::from_str(config).unwrap());
+        cli
+    }
+
+    #[test]
+    fn explicit_font_source_replaces_the_configured_source_group() {
+        let config = "[output]\nfont_family = 'Configured title'\n[subtitle]\nfont_url = 'https://example.test/font.otf'\n";
+        let cli = configured(&["sonica", "audio.wav", "--font", "chosen.ttf", "--subtitle-font-family", "Chosen caption"], config);
+        assert_eq!(cli.font.as_deref(), Some(std::path::Path::new("chosen.ttf")));
+        assert!(cli.font_url.is_none());
+        assert!(cli.font_family.is_none());
+        assert_eq!(cli.subtitle_font_family.as_deref(), Some("Chosen caption"));
+        assert!(cli.subtitle_font.is_none());
+        assert!(cli.subtitle_font_url.is_none());
+
+        let cli = configured(&["sonica", "audio.wav"], config);
+        assert_eq!(cli.font_family.as_deref(), Some("Configured title"));
+        assert_eq!(cli.subtitle_font_url.as_deref(), Some("https://example.test/font.otf"));
+    }
+
+    #[test]
+    fn explicit_default_values_still_override_configuration() {
+        let cli = configured(&["sonica", "audio.wav", "--width", "1920", "--smoothing", "0.85"], "[output]\nwidth=640\nheight=480\n[audio]\nsmoothing=0.5\n");
+        assert_eq!(cli.width, 1920);
+        assert_eq!(cli.height, 480);
+        assert_eq!(cli.smoothing, 0.85);
     }
 }
