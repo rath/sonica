@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 
 use super::embedded;
 use super::manifest::{ParamDef, ParamType, TemplateManifest};
@@ -11,103 +11,75 @@ pub struct LoadedTemplate {
     pub compute_shader: Option<String>,
 }
 
-/// Discover templates from built-in templates directory
-fn find_templates_dir() -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()));
-
-    // Check next to executable
-    if let Some(ref dir) = exe_dir {
-        let templates_dir = dir.join("templates");
-        if templates_dir.exists() {
-            return Some(templates_dir);
-        }
-        // Check parent (for target/debug layout)
-        if let Some(parent) = dir.parent() {
-            let templates_dir = parent.join("templates");
-            if templates_dir.exists() {
-                return Some(templates_dir);
-            }
-            if let Some(grandparent) = parent.parent() {
-                let templates_dir = grandparent.join("templates");
-                if templates_dir.exists() {
-                    return Some(templates_dir);
-                }
-            }
-        }
-    }
-
-    // Fall back to CARGO_MANIFEST_DIR (works in dev)
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let dir = PathBuf::from(manifest_dir).join("templates");
-    if dir.exists() {
-        return Some(dir);
-    }
-
-    None
+/// Search user assets before assets next to the executable and source tree.
+/// Returning every directory allows a partial user collection to coexist with
+/// installed and embedded templates.
+fn resource_dirs(resource: &str) -> Result<Vec<PathBuf>> {
+    let cwd = std::env::current_dir().context("Failed to locate current directory")?;
+    Ok(search_directories(
+        resource,
+        &cwd,
+        std::env::current_exe().ok().as_deref(),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    ))
 }
 
-fn find_shaders_dir() -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()));
-
-    if let Some(ref dir) = exe_dir {
-        let shaders_dir = dir.join("shaders");
-        if shaders_dir.exists() {
-            return Some(shaders_dir);
+fn search_directories(
+    resource: &str,
+    cwd: &Path,
+    executable: Option<&Path>,
+    manifest_dir: &Path,
+) -> Vec<PathBuf> {
+    let mut dirs = vec![cwd.join(resource)];
+    if let Some(parent) = executable.and_then(Path::parent) {
+        for ancestor in parent.ancestors().take(3) {
+            dirs.push(ancestor.join(resource));
         }
-        if let Some(parent) = dir.parent() {
-            let shaders_dir = parent.join("shaders");
-            if shaders_dir.exists() {
-                return Some(shaders_dir);
-            }
-            if let Some(grandparent) = parent.parent() {
-                let shaders_dir = grandparent.join("shaders");
-                if shaders_dir.exists() {
-                    return Some(shaders_dir);
+    }
+    dirs.push(manifest_dir.join(resource));
+    let mut seen = BTreeSet::new();
+    dirs.retain(|dir| dir.is_dir() && seen.insert(dir.clone()));
+    dirs
+}
+
+fn filesystem_template_names(dirs: &[PathBuf]) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    for dir in dirs {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.path().join("manifest.json").is_file() {
+                if let Some(name) = entry.file_name().to_str() {
+                    names.insert(name.to_owned());
                 }
             }
         }
     }
-
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let dir = PathBuf::from(manifest_dir).join("shaders");
-    if dir.exists() {
-        return Some(dir);
-    }
-
-    None
+    Ok(names)
 }
 
 pub fn list_templates() -> Result<Vec<String>> {
-    let mut names: Vec<String> = Vec::new();
+    let mut names = filesystem_template_names(&resource_dirs("templates")?)?;
+    names.extend(
+        embedded::embedded_templates()
+            .iter()
+            .map(|(name, _)| (*name).to_owned()),
+    );
+    Ok(names.into_iter().collect())
+}
 
-    // Filesystem templates
-    if let Some(dir) = find_templates_dir() {
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                let manifest_path = entry.path().join("manifest.json");
-                if manifest_path.exists() {
-                    if let Some(name) = entry.file_name().to_str() {
-                        names.push(name.to_string());
-                    }
-                }
-            }
-        }
+/// Explicit paths do not depend on any installation directory being present.
+fn resolve_template_dir(name: &str, cwd: &Path, dirs: &[PathBuf]) -> Option<PathBuf> {
+    let path = Path::new(name);
+    let direct = cwd.join(path);
+    if path.is_absolute() || path.components().count() > 1 {
+        return direct.is_dir().then_some(direct);
     }
-
-    // Embedded templates (add any not already found on filesystem)
-    for (name, _) in embedded::embedded_templates() {
-        if !names.iter().any(|n| n == name) {
-            names.push(name.to_string());
-        }
+    if direct.join("manifest.json").is_file() {
+        return Some(direct);
     }
-
-    names.sort();
-    Ok(names)
+    dirs.iter()
+        .map(|dir| dir.join(name))
+        .find(|dir| dir.is_dir())
 }
 
 pub fn load_template(name: &str) -> Result<LoadedTemplate> {
@@ -121,16 +93,14 @@ pub fn load_template(name: &str) -> Result<LoadedTemplate> {
 }
 
 fn try_load_template_fs(name: &str) -> Result<Option<LoadedTemplate>> {
-    let dir = match find_templates_dir() {
-        Some(d) => d,
-        None => return Ok(None),
-    };
-
-    let template_dir = dir.join(name);
-    if !template_dir.exists() {
+    let cwd = std::env::current_dir().context("Failed to locate current directory")?;
+    let Some(template_dir) = resolve_template_dir(name, &cwd, &resource_dirs("templates")?) else {
         return Ok(None);
-    }
+    };
+    load_template_dir(&template_dir).map(Some)
+}
 
+fn load_template_dir(template_dir: &Path) -> Result<LoadedTemplate> {
     let manifest_path = template_dir.join("manifest.json");
     let manifest_str = std::fs::read_to_string(&manifest_path)
         .with_context(|| format!("Failed to read manifest: {}", manifest_path.display()))?;
@@ -144,25 +114,17 @@ fn try_load_template_fs(name: &str) -> Result<Option<LoadedTemplate>> {
             .unwrap_or_default(),
     );
 
+    validate_shader_support(&manifest)?;
     let fragment_path = template_dir.join(&manifest.shaders.fragment);
     let fragment_raw = std::fs::read_to_string(&fragment_path)
         .with_context(|| format!("Failed to read shader: {}", fragment_path.display()))?;
     let fragment_shader = preprocess_imports(&fragment_raw)?;
 
-    let compute_shader = if let Some(ref compute_name) = manifest.shaders.compute {
-        let compute_path = template_dir.join(compute_name);
-        let raw = std::fs::read_to_string(&compute_path)
-            .with_context(|| format!("Failed to read compute shader: {}", compute_path.display()))?;
-        Some(preprocess_imports(&raw)?)
-    } else {
-        None
-    };
-
-    Ok(Some(LoadedTemplate {
+    Ok(LoadedTemplate {
         manifest,
         fragment_shader,
-        compute_shader,
-    }))
+        compute_shader: None,
+    })
 }
 
 fn load_template_embedded(name: &str) -> Result<LoadedTemplate> {
@@ -185,6 +147,7 @@ fn load_template_embedded(name: &str) -> Result<LoadedTemplate> {
     let manifest: TemplateManifest = serde_json::from_str(tmpl.manifest_json)
         .with_context(|| format!("Failed to parse embedded manifest for '{}'", name))?;
     warn_unknown_manifest_keys(&manifest, name);
+    validate_shader_support(&manifest)?;
 
     let fragment_shader = preprocess_imports(tmpl.fragment_wgsl)?;
 
@@ -195,9 +158,18 @@ fn load_template_embedded(name: &str) -> Result<LoadedTemplate> {
     })
 }
 
+fn validate_shader_support(manifest: &TemplateManifest) -> Result<()> {
+    anyhow::ensure!(
+        manifest.shaders.compute.is_none(),
+        "Template '{}' declares a compute shader, but compute dispatch is not supported",
+        manifest.name
+    );
+    Ok(())
+}
+
 pub fn load_shared_shader(relative_path: &str) -> Result<String> {
     // Try filesystem first
-    if let Some(dir) = find_shaders_dir() {
+    for dir in resource_dirs("shaders")? {
         let path = dir.join(relative_path);
         if path.exists() {
             return std::fs::read_to_string(&path)
@@ -248,8 +220,7 @@ pub fn inject_params(
     for key in overrides.keys() {
         validate_wgsl_identifier(key)?;
         if !manifest.parameters.contains_key(key.as_str()) {
-            let mut known: Vec<&str> =
-                manifest.parameters.keys().map(|k| k.as_str()).collect();
+            let mut known: Vec<&str> = manifest.parameters.keys().map(|k| k.as_str()).collect();
             known.sort_unstable();
             anyhow::bail!(
                 "Unknown template parameter '{key}'. Declared parameters: {}",
@@ -266,9 +237,8 @@ pub fn inject_params(
     // Manifest keys must be valid WGSL identifiers even without overrides, so
     // a declaration like "bar count" fails at load time, not at shader compile.
     for name in manifest.parameters.keys() {
-        validate_wgsl_identifier(name).with_context(|| {
-            format!("Template declares an invalid parameter name '{name}'")
-        })?;
+        validate_wgsl_identifier(name)
+            .with_context(|| format!("Template declares an invalid parameter name '{name}'"))?;
     }
 
     let mut consts = String::from("// Template parameters\n");
@@ -292,20 +262,26 @@ pub fn inject_params(
                         clamped as i64
                     );
                 }
-                consts.push_str(&format!("const PARAM_{}: i32 = {};\n", upper_name, clamped as i64));
+                consts.push_str(&format!(
+                    "const PARAM_{}: i32 = {};\n",
+                    upper_name, clamped as i64
+                ));
             }
             ParamType::Float => {
                 let v: f64 = match value {
-                    Some(v) => v.parse().with_context(|| {
-                        format!("Invalid --param {name}={v}: expected a float")
-                    })?,
+                    Some(v) => v
+                        .parse()
+                        .with_context(|| format!("Invalid --param {name}={v}: expected a float"))?,
                     None => param_def.default.as_f64().unwrap_or(0.0),
                 };
                 let clamped = manifest_clamp(param_def, v, name);
                 if !clamped.is_finite() {
                     anyhow::bail!("--param {name}={v} is not a finite float");
                 }
-                consts.push_str(&format!("const PARAM_{}: f32 = {:.6};\n", upper_name, clamped));
+                consts.push_str(&format!(
+                    "const PARAM_{}: f32 = {:.6};\n",
+                    upper_name, clamped
+                ));
             }
             ParamType::Bool => {
                 let v = match value.map(String::as_str) {
@@ -346,9 +322,7 @@ pub fn inject_params(
                         arr.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0),
                     )
                 } else {
-                    log::warn!(
-                        "Color parameter '{name}' has no usable default; emitting black"
-                    );
+                    log::warn!("Color parameter '{name}' has no usable default; emitting black");
                     (0.0, 0.0, 0.0)
                 };
                 consts.push_str(&format!("const PARAM_{}_R: f32 = {:.6};\n", upper_name, r));
@@ -448,6 +422,73 @@ mod tests {
         }
     }
 
+    fn write_template(dir: &Path, name: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            format!(r#"{{"name":"{name}","display_name":"{name}","shaders":{{"fragment":"main.wgsl"}}}}"#),
+        ).unwrap();
+        std::fs::write(dir.join("main.wgsl"), "@fragment fn fs_main() {}").unwrap();
+    }
+
+    #[test]
+    fn explicit_paths_work_without_installation_assets() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path();
+        let custom = cwd.join("custom").join("look");
+        write_template(&custom, "look");
+        for name in [custom.to_str().unwrap(), "custom/look"] {
+            let path = resolve_template_dir(name, cwd, &[]).unwrap();
+            assert_eq!(path, custom);
+            assert_eq!(load_template_dir(&path).unwrap().manifest.name, "look");
+        }
+    }
+
+    #[test]
+    fn discovers_user_templates_and_falls_through_to_installed_assets() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("project");
+        let installed = temp.path().join("installed");
+        let source = temp.path().join("removed-source-tree");
+        write_template(&cwd.join("templates/override"), "user");
+        write_template(&installed.join("templates/override"), "installed");
+        write_template(&installed.join("templates/only-installed"), "installed");
+        let dirs = search_directories("templates", &cwd, Some(&installed.join("sonica")), &source);
+        assert_eq!(
+            filesystem_template_names(&dirs)
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["only-installed", "override"]
+        );
+        assert_eq!(
+            resolve_template_dir("override", &cwd, &dirs).unwrap(),
+            cwd.join("templates/override")
+        );
+        assert_eq!(
+            resolve_template_dir("only-installed", &cwd, &dirs).unwrap(),
+            installed.join("templates/only-installed")
+        );
+        write_template(&cwd.join("override"), "explicit");
+        assert_eq!(
+            resolve_template_dir("override", &cwd, &dirs).unwrap(),
+            cwd.join("override")
+        );
+    }
+
+    #[test]
+    fn rejects_compute_templates_before_loading_shader_files() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("manifest.json"),
+            r#"{"name":"compute","display_name":"Compute","shaders":{"fragment":"absent.wgsl","compute":"absent-compute.wgsl"}}"#,
+        ).unwrap();
+        let message = load_template_dir(temp.path()).err().unwrap().to_string();
+        assert!(
+            message.contains("compute dispatch is not supported"),
+            "{message}"
+        );
+    }
+
     fn test_shader() -> &'static str {
         "@fragment fn fs_main() {}"
     }
@@ -455,8 +496,9 @@ mod tests {
     #[test]
     fn emits_consts_for_overrides() {
         let manifest = manifest_with(vec![("bar_count", "int", serde_json::json!(64))]);
-        let overrides: HashMap<String, String> =
-            [("bar_count".to_string(), "128".to_string())].into_iter().collect();
+        let overrides: HashMap<String, String> = [("bar_count".to_string(), "128".to_string())]
+            .into_iter()
+            .collect();
 
         let src = inject_params(test_shader(), &manifest, &overrides).unwrap();
 
@@ -467,8 +509,9 @@ mod tests {
     #[test]
     fn rejects_unknown_override_keys() {
         let manifest = manifest_with(vec![]);
-        let overrides: HashMap<String, String> =
-            [("bark_count".to_string(), "12".to_string())].into_iter().collect();
+        let overrides: HashMap<String, String> = [("bark_count".to_string(), "12".to_string())]
+            .into_iter()
+            .collect();
 
         let err = inject_params(test_shader(), &manifest, &overrides).unwrap_err();
 
@@ -483,28 +526,41 @@ mod tests {
             ("bars", "int", serde_json::json!(8)),
         ]);
 
-        let bad_float: HashMap<String, String> =
-            [("density".to_string(), "thick".to_string())].into_iter().collect();
-        assert!(format!("{err:#}", err = inject_params(test_shader(), &manifest, &bad_float).unwrap_err())
-            .contains("Invalid --param density=thick"));
+        let bad_float: HashMap<String, String> = [("density".to_string(), "thick".to_string())]
+            .into_iter()
+            .collect();
+        assert!(format!(
+            "{err:#}",
+            err = inject_params(test_shader(), &manifest, &bad_float).unwrap_err()
+        )
+        .contains("Invalid --param density=thick"));
 
-        let bad_int: HashMap<String, String> =
-            [("bars".to_string(), "12.5".to_string())].into_iter().collect();
-        assert!(format!("{err:#}", err = inject_params(test_shader(), &manifest, &bad_int).unwrap_err())
-            .contains("expected an integer"));
+        let bad_int: HashMap<String, String> = [("bars".to_string(), "12.5".to_string())]
+            .into_iter()
+            .collect();
+        assert!(format!(
+            "{err:#}",
+            err = inject_params(test_shader(), &manifest, &bad_int).unwrap_err()
+        )
+        .contains("expected an integer"));
 
-        let bad_bool: HashMap<String, String> =
-            [("mirror".to_string(), "maybe".to_string())].into_iter().collect();
-        assert!(format!("{err:#}", err = inject_params(test_shader(), &manifest, &bad_bool).unwrap_err())
-            .contains("expected true/false"));
+        let bad_bool: HashMap<String, String> = [("mirror".to_string(), "maybe".to_string())]
+            .into_iter()
+            .collect();
+        assert!(format!(
+            "{err:#}",
+            err = inject_params(test_shader(), &manifest, &bad_bool).unwrap_err()
+        )
+        .contains("expected true/false"));
     }
 
     #[test]
     fn clamps_overrides_to_manifest_min_max() {
         let mut manifest = manifest_with(vec![("brightness", "float", serde_json::json!(1.0))]);
         manifest.parameters.get_mut("brightness").unwrap().max = Some(serde_json::json!(2.0));
-        let overrides: HashMap<String, String> =
-            [("brightness".to_string(), "9.0".to_string())].into_iter().collect();
+        let overrides: HashMap<String, String> = [("brightness".to_string(), "9.0".to_string())]
+            .into_iter()
+            .collect();
 
         let src = inject_params(test_shader(), &manifest, &overrides).unwrap();
 
@@ -514,8 +570,9 @@ mod tests {
     #[test]
     fn rejects_int_overflowing_i32() {
         let manifest = manifest_with(vec![("bars", "int", serde_json::json!(8))]);
-        let overrides: HashMap<String, String> =
-            [("bars".to_string(), "99999999999".to_string())].into_iter().collect();
+        let overrides: HashMap<String, String> = [("bars".to_string(), "99999999999".to_string())]
+            .into_iter()
+            .collect();
 
         let err = inject_params(test_shader(), &manifest, &overrides).unwrap_err();
 
@@ -525,8 +582,9 @@ mod tests {
     #[test]
     fn rejects_non_identifier_keys() {
         let manifest = manifest_with(vec![]);
-        let overrides: HashMap<String, String> =
-            [("bar count".to_string(), "1".to_string())].into_iter().collect();
+        let overrides: HashMap<String, String> = [("bar count".to_string(), "1".to_string())]
+            .into_iter()
+            .collect();
 
         let err = inject_params(test_shader(), &manifest, &overrides).unwrap_err();
 
@@ -556,9 +614,8 @@ fn embedded_template_shaders_pass_strict_wgsl_validation() {
     );
 
     for (name, template) in embedded::embedded_templates() {
-        let manifest: super::manifest::TemplateManifest = parse_manifest_json(
-            template.manifest_json,
-        );
+        let manifest: super::manifest::TemplateManifest =
+            parse_manifest_json(template.manifest_json);
         let shader = inject_params(
             template.fragment_wgsl,
             &manifest,
