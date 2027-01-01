@@ -336,7 +336,11 @@ fn pass3_smooth(
         .fold(0.0f32, f32::max)
         .max(1e-10);
     let mut peak_bins = vec![1e-10f32; num_bins];
+    let mut raw_peaks = [0.0f32; 4];
     for frame in &raw {
+        for (peak, value) in raw_peaks.iter_mut().zip(levels(frame)) {
+            *peak = peak.max(value);
+        }
         for (peak, &value) in peak_bins.iter_mut().zip(&frame.fft_bins) {
             *peak = peak.max(value);
         }
@@ -350,6 +354,7 @@ fn pass3_smooth(
     let mut frames: Vec<SmoothedFrame> = Vec::with_capacity(n);
     let mut previous_levels = levels(&raw[0]);
     let mut peak_levels = [global.peak_rms.max(1e-10), 1e-10, 1e-10, 1e-10];
+    let mut dynamics = Dynamics::new(raw_peaks, fps);
 
     // Store forward values directly in the final frames. Only the original
     // FFT and the forward/output FFT need whole-track storage; waveforms move
@@ -378,6 +383,7 @@ fn pass3_smooth(
             beat_intensity *= beat_decay;
         }
         frames.push(SmoothedFrame {
+            dynamics: dynamics.sample(levels(frame)),
             fft_bins,
             bass,
             mid,
@@ -431,6 +437,56 @@ fn pass3_smooth(
         }
     }
     frames
+}
+
+/// A causal envelope alongside the slower bidirectional spectrum. Compute it
+/// before smoothing so a short attack survives and silence has no pre-echo.
+struct Dynamics {
+    peaks: [f32; 4],
+    state: [f32; 4],
+    attack: f32,
+    release: f32,
+}
+
+impl Dynamics {
+    fn new(mut peaks: [f32; 4], fps: u32) -> Self {
+        // Avoid turning spectral leakage from a single tone into full-scale
+        // motion in bands that have little or no recorded energy.
+        let floor = peaks[1..].iter().copied().fold(0.0, f32::max) * 0.025;
+        for peak in &mut peaks[1..] {
+            *peak = peak.max(floor).max(1e-8);
+        }
+        peaks[0] = peaks[0].max(1e-5);
+        let dt = 1.0 / fps.max(1) as f32;
+        Self {
+            peaks,
+            state: [0.0; 4],
+            attack: 1.0 - (-dt / 0.036).exp(),
+            release: 1.0 - (-dt / 0.115).exp(),
+        }
+    }
+
+    fn sample(&mut self, levels: [f32; 4]) -> [f32; 4] {
+        let audible = levels[0] > (self.peaks[0] * 0.005).max(1e-5);
+        for ((state, value), peak) in self.state.iter_mut().zip(levels).zip(self.peaks) {
+            let target = if audible {
+                (value / peak).clamp(0.0, 1.0).sqrt()
+            } else {
+                0.0
+            };
+            let alpha = if target > *state {
+                self.attack
+            } else {
+                self.release
+            };
+            *state += alpha * (target - *state);
+            if *state < 1e-5 {
+                *state = 0.0;
+            }
+        }
+        let [rms, bass, mid, high] = self.state;
+        [bass, mid, high, rms]
+    }
 }
 
 /// RMS followed by the three band groups consumed by frame uniforms.
@@ -656,6 +712,57 @@ mod tests {
                     assert_close(phase, expected_phase);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn dynamics_capture_attacks_without_changing_the_smoothed_bands() {
+        let mut raw = fixture_frames(60);
+        for (i, frame) in raw.iter_mut().enumerate() {
+            let hot = f32::from(i == 10);
+            frame.rms = hot * 0.5;
+            frame.bass = hot;
+            frame.sub_bass = 0.0;
+            frame.low_mid = 0.0;
+            frame.mid = hot * 0.000001;
+            frame.upper_mid = 0.0;
+            frame.presence = 0.0;
+            frame.brilliance = 0.0;
+        }
+        let global = GlobalAnalysis {
+            duration: 2.0,
+            peak_rms: 0.5,
+            beat_times: vec![1.0 / 3.0],
+            tempo_bpm: 120.0,
+        };
+        let slow = pass3_smooth(raw.clone(), &global, 30, 0.99);
+        let direct = pass3_smooth(raw, &global, 30, 0.0);
+        assert!(slow[10].rms < 0.02);
+        assert!(slow[..10].iter().all(|f| f.dynamics == [0.0; 4]));
+        let [bass, mid, high, level] = slow[10].dynamics;
+        assert!(bass > 0.55 && level > 0.55 && mid < 0.01 && high == 0.0);
+        assert_eq!(slow[59].dynamics, [0.0; 4]);
+        for (a, b) in slow.iter().zip(&direct) {
+            assert_eq!(a.dynamics, b.dynamics);
+        }
+    }
+
+    #[test]
+    fn dynamics_follow_wall_time_across_frame_rates() {
+        let mut reference = None;
+        for fps in [15, 30, 60, 120, 1000] {
+            let mut dynamics = Dynamics::new([1.0; 4], fps);
+            let mut attack = 0.0;
+            let mut release = 0.0;
+            for _ in 0..fps / 5 {
+                attack = dynamics.sample([1.0; 4])[0];
+            }
+            for _ in 0..fps / 5 {
+                release = dynamics.sample([0.0; 4])[0];
+            }
+            let (a, r) = *reference.get_or_insert((attack, release));
+            assert_close(a, attack);
+            assert!((r - release).abs() < 1e-5);
         }
     }
 

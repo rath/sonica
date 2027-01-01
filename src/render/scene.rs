@@ -1,4 +1,4 @@
-//! Art direction and slow musical motion, independent of the legacy shader ABI.
+//! Art direction and musical motion, independent of the legacy shader ABI.
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 
@@ -13,6 +13,10 @@ pub struct SceneUniforms {
     pub accent: [f32; 4],
     /// Slow energy, integrated motion time, section progress, beat count.
     pub motion: [f32; 4],
+    /// Impact, delayed response, level-driven time, continuous beat travel.
+    pub rhythm: [f32; 4],
+    /// Fast bass, mid, high and RMS envelopes.
+    pub dynamics: [f32; 4],
 }
 
 impl Default for SceneUniforms {
@@ -77,6 +81,8 @@ impl Palette {
             foreground: rgba(1),
             accent: rgba(2),
             motion,
+            rhythm: [0.0; 4],
+            dynamics: [0.0; 4],
         }
     }
 }
@@ -97,6 +103,52 @@ fn parse_color(value: &str) -> Result<[f32; 3]> {
         }
     };
     Ok([linear(16), linear(8), linear(0)])
+}
+
+/// Evaluate each detected attack at its audio timestamp, even between video
+/// frames. The two pulse shapes peak at different times. The integral of
+/// the third shape advances one unit per onset without a hard phase reset.
+pub struct Rhythm<'a> {
+    onsets: &'a [f32],
+    settled: usize,
+    elapsed: f64,
+    dt: f64,
+}
+
+impl<'a> Rhythm<'a> {
+    pub fn new(onsets: &'a [f32], fps: u32) -> Self {
+        Self {
+            onsets,
+            settled: 0,
+            elapsed: 0.0,
+            dt: 1.0 / f64::from(fps.max(1)),
+        }
+    }
+
+    pub fn sample(&mut self, time: f32, level: f32) -> [f32; 4] {
+        // Once the slowest tail falls below 0.001 the whole beat is carried
+        // by the integer count. Work stays bounded even for long recordings.
+        while self.settled < self.onsets.len() && time - self.onsets[self.settled] >= 1.5 {
+            self.settled += 1;
+        }
+        let mut hit = 0.0f32;
+        let mut follow = 0.0f32;
+        let mut travel = self.settled as f32;
+        for onset in &self.onsets[self.settled..] {
+            let age = time - onset;
+            if age < 0.0 {
+                break;
+            }
+            let pulse = |x: f32| x * (1.0 - x).exp();
+            hit = hit.max(pulse(age / 0.045));
+            follow = follow.max(pulse(age / 0.14));
+            let t = age / 0.075;
+            travel += 1.0 - (1.0 + t) * (-t).exp();
+        }
+        let elapsed = self.elapsed as f32;
+        self.elapsed += self.dt * f64::from(1.85 * level);
+        [hit, follow, elapsed, travel]
+    }
 }
 
 /// Offline analysis adds a slower timescale without changing audio features.
@@ -203,6 +255,7 @@ mod tests {
     fn frames(n: usize, fps: u32, level: f32) -> Vec<SmoothedFrame> {
         (0..n)
             .map(|i| SmoothedFrame {
+                dynamics: [level; 4],
                 fft_bins: vec![],
                 bass: level,
                 mid: level,
@@ -239,7 +292,40 @@ mod tests {
         ] {
             assert!(Palette::parse(bad).is_err(), "{bad}");
         }
-        assert_eq!(std::mem::size_of::<SceneUniforms>(), 64);
+        assert_eq!(std::mem::size_of::<SceneUniforms>(), 96);
+        assert_eq!(std::mem::offset_of!(SceneUniforms, motion), 48);
+        assert_eq!(std::mem::offset_of!(SceneUniforms, rhythm), 64);
+        assert_eq!(std::mem::offset_of!(SceneUniforms, dynamics), 80);
+    }
+
+    #[test]
+    fn attacks_lead_follow_through_and_do_not_reset_travel() {
+        let mut rhythm = Rhythm::new(&[0.25, 0.55, 0.67], 30);
+        assert_eq!(rhythm.sample(0.24, 0.0), [0.0; 4]);
+        let hit = rhythm.sample(0.295, 0.0);
+        assert!(hit[0] > 0.99 && hit[1] < 0.7);
+        let follow = rhythm.sample(0.39, 0.0);
+        assert!(follow[0] < 0.4 && follow[1] > 0.99);
+        let mut previous = follow[3];
+        for i in 40..300 {
+            let [hit, tail, elapsed, travel] = rhythm.sample(i as f32 / 100.0, 0.0);
+            assert!((0.0..=1.0).contains(&hit) && (0.0..=1.0).contains(&tail));
+            assert_eq!(elapsed, 0.0);
+            assert!(travel >= previous && travel - previous < 0.1);
+            previous = travel;
+        }
+        assert_eq!(rhythm.sample(3.0, 0.0), [0.0, 0.0, 0.0, 3.0]);
+    }
+
+    #[test]
+    fn motion_preserves_subframe_beats_and_stops_with_the_sound() {
+        for fps in [1, 15, 24, 30, 60, 120, 1000] {
+            let mut rhythm = Rhythm::new(&[0.05, 0.35, 0.71], fps);
+            for i in 0..fps * 3 {
+                rhythm.sample(i as f32 / fps as f32, if i < fps { 1.0 } else { 0.0 });
+            }
+            assert_eq!(rhythm.sample(3.0, 0.0), [0.0, 0.0, 1.85, 3.0]);
+        }
     }
 
     #[test]

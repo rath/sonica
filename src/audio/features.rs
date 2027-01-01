@@ -21,6 +21,8 @@ pub struct FrameFeatures {
 /// Smoothed and normalized per-frame data (Pass 3 output), ready for GPU
 #[derive(Clone, Debug)]
 pub struct SmoothedFrame {
+    /// Fast bass, mid, high and RMS envelopes for material deformation.
+    pub dynamics: [f32; 4],
     /// FFT magnitude bins, smoothed and normalized (0.0-1.0)
     pub fft_bins: Vec<f32>,
     /// Simplified 3-band energies for uniforms (0.0-1.0)

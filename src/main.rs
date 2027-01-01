@@ -24,7 +24,7 @@ use render::overlay::{OverlayBatch, OverlayRenderer};
 use render::pipeline::{FrameUniforms, RenderPipeline, TemplateInputs};
 use render::poster::PosterText;
 use render::postprocess::PostProcessChain;
-use render::scene::{Palette, SceneUniforms, VisualTimeline};
+use render::scene::{Palette, Rhythm, SceneUniforms, VisualTimeline};
 use render::text::{load_font_from_url, TextOverlay};
 use templates::loader;
 
@@ -806,6 +806,7 @@ fn main() -> Result<()> {
     };
     let mut encoder = Encoder::new(&gpu, &cli, input, reusable_output)?;
 
+    let mut rhythm = Rhythm::new(&global.beat_times, cli.fps);
     for (frame_idx, frame) in frames.into_iter().enumerate() {
         // Advance to the correct template slot
         while current_slot_idx + 1 < slots.len() && frame_idx >= slots[current_slot_idx].end_frame {
@@ -828,7 +829,9 @@ fn main() -> Result<()> {
         );
         gpu.queue
             .write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-        let scene = slot.palette.uniforms(cli.seed, timeline.motion(frame_idx));
+        let mut scene = slot.palette.uniforms(cli.seed, timeline.motion(frame_idx));
+        scene.dynamics = frame.dynamics;
+        scene.rhythm = rhythm.sample(frame.time, frame.dynamics[3]);
         gpu.queue
             .write_buffer(&scene_buffer, 0, bytemuck::bytes_of(&scene));
         gpu.queue

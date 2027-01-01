@@ -772,6 +772,8 @@ struct PPUniforms {
     foreground: vec4<f32>,
     accent: vec4<f32>,
     motion: vec4<f32>,
+    rhythm: vec4<f32>,
+    dynamics: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> pp: PPUniforms;
@@ -1149,7 +1151,7 @@ mod tests {
 
     #[test]
     fn uniforms_match_wgsl_alignment() {
-        assert_eq!(std::mem::size_of::<PostProcessUniforms>(), 128);
+        assert_eq!(std::mem::size_of::<PostProcessUniforms>(), 160);
         assert_eq!(std::mem::offset_of!(PostProcessUniforms, audio), 16);
         assert_eq!(std::mem::offset_of!(PostProcessUniforms, scene), 64);
     }

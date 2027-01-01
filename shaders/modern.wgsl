@@ -24,6 +24,10 @@ struct SceneUniforms {
     accent: vec4<f32>,
     // Slow energy, integrated energy time, segment progress, cumulative beats.
     motion: vec4<f32>,
+    // Impact, delayed response, integrated audio time, smooth onset count.
+    rhythm: vec4<f32>,
+    // Fast bass, mid, high and full-band envelopes.
+    dynamics: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: FrameUniforms;
