@@ -218,6 +218,7 @@ fn template_switches_preserve_default_effects_and_explicit_overrides() -> Result
         ("000_plain", vec![]),
         ("001_single", vec!["vignette"]),
         ("002_double", vec!["vignette", "vignette"]),
+        ("003_black", vec![]),
     ] {
         let template = dir.path().join("templates").join(name);
         fs::create_dir_all(&template)?;
@@ -229,8 +230,9 @@ fn template_switches_preserve_default_effects_and_explicit_overrides() -> Result
             })
             .to_string(),
         )?;
-        fs::write(template.join("main.wgsl"),
-            "// #import \"common.wgsl\"\n@fragment fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> { return vec4<f32>(0.5, 0.5, 0.5, 1.0); }\n")?;
+        let level = if name == "003_black" { "0.0" } else { "0.5" };
+        fs::write(template.join("main.wgsl"), format!(
+            "// #import \"common.wgsl\"\n@fragment fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {{ return vec4<f32>({level}, {level}, {level}, 1.0); }}\n"))?;
     }
     let listing = run(Command::new(env!("CARGO_BIN_EXE_sonica"))
         .current_dir(dir.path())
@@ -241,7 +243,7 @@ fn template_switches_preserve_default_effects_and_explicit_overrides() -> Result
     run(Command::new("ffmpeg")
         .args(["-v", "error", "-f", "lavfi", "-i", &source])
         .arg(dir.path().join("audio.wav")))?;
-    for override_effects in [false, true] {
+    for override_effects in [None, Some("none"), Some("echo:2")] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_sonica"));
         command.current_dir(dir.path()).args([
             "audio.wav",
@@ -260,8 +262,8 @@ fn template_switches_preserve_default_effects_and_explicit_overrides() -> Result
             "--crf",
             "0",
         ]);
-        if override_effects {
-            command.args(["--effects", "none"]);
+        if let Some(effects) = override_effects {
+            command.args(["--effects", effects]);
         }
         run(&mut command)?;
         let pixels = run(Command::new("ffmpeg")
@@ -271,7 +273,7 @@ fn template_switches_preserve_default_effects_and_explicit_overrides() -> Result
                 "-map",
                 "0:v:0",
                 "-frames:v",
-                "6",
+                "8",
                 "-pix_fmt",
                 "rgb24",
                 "-f",
@@ -279,13 +281,19 @@ fn template_switches_preserve_default_effects_and_explicit_overrides() -> Result
                 "pipe:1",
             ]))?;
         let frame_size = 64 * 64 * 3;
-        assert_eq!(pixels.len(), 6 * frame_size);
+        assert_eq!(pixels.len(), 8 * frame_size);
         let corner = |frame: usize| pixels[frame * frame_size];
         let center = |frame: usize| pixels[frame * frame_size + (32 * 64 + 32) * 3];
         for frame in [0, 2, 4] {
             assert!(center(frame).abs_diff(center(0)) <= 3, "center at {frame}");
         }
-        if override_effects {
+        // The first black frame must not inherit the previous gray frame,
+        // even when every slot reuses the same temporal history surfaces.
+        assert!(
+            center(6) <= 3 && center(7) <= 3,
+            "stale history at cut {override_effects:?}"
+        );
+        if override_effects.is_some() {
             assert_eq!(corner(0), corner(2));
             assert_eq!(corner(2), corner(4));
         } else {

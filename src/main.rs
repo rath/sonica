@@ -189,7 +189,7 @@ struct TemplateSlot {
     pipeline: RenderPipeline,
     bind_groups: Vec<wgpu::BindGroup>,
     simulation: Option<InkSimulation>,
-    postprocess: PostProcessChain,
+    chain_index: usize,
     name: String,
     end_frame: usize,
     palette: Palette,
@@ -452,11 +452,21 @@ fn main() -> Result<()> {
         .take(num_templates)
         .map(|name| loader::load_template(name))
         .collect::<Result<Vec<_>>>()?;
+    // Each slot runs once. Reuse identical chains, including their full-size
+    // temporal targets, and invalidate the history at every cut.
+    let mut effect_lists = Vec::new();
+    let mut chain_indices = Vec::with_capacity(num_templates);
     for template in &templates {
-        render::postprocess::validate_effects(resolved_effects(
-            &cli.effects,
-            &template.manifest.default_effects,
-        ))?;
+        let effects = resolved_effects(&cli.effects, &template.manifest.default_effects);
+        let index = match effect_lists.iter().position(|list| *list == effects) {
+            Some(index) => index,
+            None => {
+                render::postprocess::validate_effects(effects)?;
+                effect_lists.push(effects);
+                effect_lists.len() - 1
+            }
+        };
+        chain_indices.push(index);
     }
 
     // 4. Initialize GPU
@@ -467,26 +477,30 @@ fn main() -> Result<()> {
     } else {
         TEXTURE_FORMAT
     };
-    // Template pipelines share scratch textures because only one template is
-    // active per frame. Multi-template rendering uses a separate final target
-    // so chains with different pass counts cannot sample their own output.
-    let uses_effects = templates
+    // Chains of different lengths share scratch targets but require a
+    // separate final output to avoid reading and writing the same surface.
+    let uses_effects = effect_lists
         .iter()
-        .map(|template| {
-            render::postprocess::has_effects(resolved_effects(
-                &cli.effects,
-                &template.manifest.default_effects,
-            ))
-        })
+        .map(|effects| render::postprocess::has_effects(effects))
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .any(|enabled| enabled);
-    let shared_targets = (num_templates > 1 && uses_effects).then(|| {
+    let shared_targets = (effect_lists.len() > 1 && uses_effects).then(|| {
         [
             frame::target(&gpu.device, cli.width, cli.height),
             frame::target(&gpu.device, cli.width, cli.height),
         ]
     });
+    let mut chains = effect_lists
+        .iter()
+        .map(|effects| {
+            if let Some(targets) = &shared_targets {
+                PostProcessChain::new_with_targets(&gpu.device, effects, output_format, targets)
+            } else {
+                PostProcessChain::new(&gpu.device, cli.width, cli.height, effects, output_format)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     // 5. Create shared GPU buffers
     let uniform_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -540,13 +554,8 @@ fn main() -> Result<()> {
     let boundaries = timeline.boundaries(num_templates, cli.fps);
     let mut slots: Vec<TemplateSlot> = Vec::with_capacity(num_templates);
 
-    for (i, tmpl) in templates.into_iter().enumerate() {
-        let effects = resolved_effects(&cli.effects, &tmpl.manifest.default_effects);
-        let postprocess = if let Some(targets) = &shared_targets {
-            PostProcessChain::new_with_targets(&gpu.device, effects, output_format, targets)?
-        } else {
-            PostProcessChain::new(&gpu.device, cli.width, cli.height, effects, output_format)?
-        };
+    for (i, tmpl) in templates.iter().enumerate() {
+        let chain_index = chain_indices[i];
         let shader_src =
             loader::inject_params(&tmpl.fragment_shader, &tmpl.manifest, &param_overrides)?;
         let inputs = TemplateInputs {
@@ -558,7 +567,7 @@ fn main() -> Result<()> {
         let pipeline = RenderPipeline::new(
             &gpu.device,
             &shader_src,
-            postprocess.template_format(),
+            chains[chain_index].template_format(),
             inputs,
         )?;
         let poster = if tmpl.manifest.poster_text {
@@ -659,7 +668,7 @@ fn main() -> Result<()> {
         log::info!(
             "Template {} effects: {:?}",
             tmpl.manifest.display_name,
-            effects
+            effect_lists[chain_index]
         );
 
         let start_frame = boundaries[i];
@@ -683,7 +692,7 @@ fn main() -> Result<()> {
             pipeline,
             bind_groups,
             simulation,
-            postprocess,
+            chain_index,
             name: tmpl.manifest.display_name.clone(),
             end_frame,
             palette,
@@ -790,8 +799,8 @@ fn main() -> Result<()> {
         .enabled()
         .then(|| OverlayRenderer::new(&gpu.device, output_format.remove_srgb_suffix()))
         .transpose()?;
-    let reusable_output = if num_templates == 1 {
-        slots[0].postprocess.reusable_output()
+    let reusable_output = if chains.len() == 1 {
+        chains[0].reusable_output()
     } else {
         None
     };
@@ -801,9 +810,11 @@ fn main() -> Result<()> {
         // Advance to the correct template slot
         while current_slot_idx + 1 < slots.len() && frame_idx >= slots[current_slot_idx].end_frame {
             current_slot_idx += 1;
+            chains[slots[current_slot_idx].chain_index].reset_history();
             log::info!("Switching to template: {}", slots[current_slot_idx].name);
         }
         let slot = &mut slots[current_slot_idx];
+        let postprocess = &mut chains[slot.chain_index];
 
         // Update uniforms
         let uniforms = build_uniforms(
@@ -837,12 +848,11 @@ fn main() -> Result<()> {
             frame::draw_fullscreen(
                 commands,
                 "template",
-                slot.postprocess.template_target(output),
+                postprocess.template_target(output),
                 &slot.pipeline.pipeline,
                 &slot.bind_groups[state_index],
             );
-            slot.postprocess
-                .run_with_scene(commands, &gpu.queue, &uniforms, &scene, output);
+            postprocess.run_with_scene(commands, &gpu.queue, &uniforms, &scene, output);
             if let Some(pass) = &mut overlay_pass {
                 let color = if slot.scene {
                     slot.palette.text_color()
