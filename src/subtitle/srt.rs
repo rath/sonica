@@ -1,6 +1,7 @@
 use super::cue::SubtitleCue;
 use anyhow::{Context, Result};
 use std::path::Path;
+use std::io::Write;
 
 pub fn read_srt(path: &Path) -> Result<Vec<SubtitleCue>> {
     let content = std::fs::read_to_string(path)
@@ -11,7 +12,7 @@ pub fn read_srt(path: &Path) -> Result<Vec<SubtitleCue>> {
 
 pub fn write_srt(path: &Path, cues: &[SubtitleCue]) -> Result<()> {
     let content = format_srt(cues);
-    std::fs::write(path, content)
+    crate::files::atomic_write(path, |file| Ok(file.write_all(content.as_bytes())?))
         .with_context(|| format!("Failed to write subtitle file: {}", path.display()))
 }
 

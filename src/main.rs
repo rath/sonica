@@ -4,6 +4,7 @@ mod audio;
 mod render;
 mod templates;
 mod encode;
+mod files;
 #[cfg(feature = "subtitles")]
 mod subtitle;
 
@@ -261,6 +262,13 @@ fn main() -> Result<()> {
             "--subtitle-file cannot be combined with --subtitles, --write-subtitles, or --transcribe-only"
         );
     }
+
+    files::validate_outputs(
+        input,
+        (!cli.transcribe_only).then_some(cli.output.as_path()),
+        cli.write_subtitles.as_deref(),
+        cli.subtitle_file.as_deref(),
+    )?;
 
     let title_font_sources = [
         cli.font.is_some(),
