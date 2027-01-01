@@ -179,6 +179,10 @@ pub fn load_shared_shader(relative_path: &str) -> Result<String> {
     }
 
     // Fall back to embedded
+    load_shared_shader_embedded(relative_path)
+}
+
+fn load_shared_shader_embedded(relative_path: &str) -> Result<String> {
     embedded::embedded_shared_shader(relative_path)
         .map(|s| s.to_string())
         .ok_or_else(|| anyhow::anyhow!("Shared shader '{}' not found", relative_path))
@@ -186,12 +190,19 @@ pub fn load_shared_shader(relative_path: &str) -> Result<String> {
 
 /// Process `// #import "filename.wgsl"` directives by replacing them with shared shader contents.
 pub fn preprocess_imports(shader_src: &str) -> Result<String> {
+    preprocess_imports_with(shader_src, load_shared_shader)
+}
+
+fn preprocess_imports_with(
+    shader_src: &str,
+    mut load_shared: impl FnMut(&str) -> Result<String>,
+) -> Result<String> {
     let mut result = String::with_capacity(shader_src.len());
     for line in shader_src.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("// #import \"") {
             if let Some(filename) = rest.strip_suffix('"') {
-                let shared = load_shared_shader(filename)?;
+                let shared = load_shared(filename)?;
                 result.push_str(&shared);
                 result.push('\n');
                 continue;
@@ -596,6 +607,71 @@ mod tests {
 
         assert!(format!("{err:#}").contains("not a valid WGSL identifier"));
     }
+
+    #[test]
+    fn shared_imports_have_a_complete_embedded_fallback() {
+        // This resolver is the production fallback and never searches the
+        // source checkout, working directory, or executable directory.
+        for name in ["common.wgsl", "modern.wgsl"] {
+            let imported = preprocess_imports_with(
+                &format!("// #import \"{name}\""),
+                load_shared_shader_embedded,
+            )
+            .unwrap();
+            let expected = embedded::embedded_shared_shader(name).unwrap();
+            assert_eq!(imported, format!("{expected}\n"));
+            validate_embedded_wgsl(&imported, name);
+        }
+        assert!(preprocess_imports_with(
+            "// #import \"missing-from-binary.wgsl\"",
+            load_shared_shader_embedded,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn modern_embedded_templates_validate_default_and_boundary_overrides() {
+        for name in [
+            "spectral_relief",
+            "living_membrane",
+            "refractive_object",
+            "kinetic_poster",
+            "ink_flow",
+            "granular_sculpture",
+        ] {
+            let (_, template) = embedded::embedded_templates()
+                .iter()
+                .find(|(candidate, _)| *candidate == name)
+                .unwrap_or_else(|| panic!("'{name}' is missing from the binary"));
+            let manifest = parse_manifest_json(template.manifest_json);
+            validate_shader_support(&manifest).unwrap();
+            let shader =
+                preprocess_imports_with(template.fragment_wgsl, load_shared_shader_embedded)
+                    .unwrap();
+            for variant in ["default", "min", "max"] {
+                let overrides = manifest
+                    .parameters
+                    .iter()
+                    .map(|(key, parameter)| {
+                        let value = match variant {
+                            "min" => parameter.min.as_ref(),
+                            "max" => parameter.max.as_ref(),
+                            _ => Some(&parameter.default),
+                        }
+                        .unwrap_or_else(|| panic!("'{name}.{key}' lacks a {variant} value"));
+                        assert!(
+                            value.is_number(),
+                            "'{name}.{key}' has a nonnumeric {variant}"
+                        );
+                        (key.clone(), value.to_string())
+                    })
+                    .collect();
+                let injected = inject_params(&shader, &manifest, &overrides)
+                    .unwrap_or_else(|err| panic!("'{name}' {variant} overrides failed: {err:#}"));
+                validate_embedded_wgsl(&injected, &format!("{name} ({variant} overrides)"));
+            }
+        }
+    }
 }
 
 /// Compiled-time validated: every embedded template's WGSL (and its
@@ -603,18 +679,7 @@ mod tests {
 /// validation, matching what runtime backends enforce.
 #[test]
 fn embedded_template_shaders_pass_strict_wgsl_validation() {
-    let validate = |shader: &str, name: &str| {
-        let module = naga::front::wgsl::parse_str(shader)
-            .unwrap_or_else(|err| panic!("'{name}' WGSL parse error: {err}"));
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::default(),
-        )
-        .validate(&module)
-        .unwrap_or_else(|err| panic!("'{name}' WGSL validation error: {err}"));
-    };
-
-    validate(
+    validate_embedded_wgsl(
         embedded::embedded_shared_shader("common.wgsl").unwrap(),
         "shaders/common.wgsl",
     );
@@ -628,9 +693,9 @@ fn embedded_template_shaders_pass_strict_wgsl_validation() {
             &std::collections::HashMap::new(),
         )
         .unwrap_or_else(|err| panic!("'{name}' parameter injection failed: {err:#}"));
-        let composed = preprocess_imports(&shader)
+        let composed = preprocess_imports_with(&shader, load_shared_shader_embedded)
             .unwrap_or_else(|err| panic!("'{name}' import processing failed: {err}"));
-        validate(&composed, name);
+        validate_embedded_wgsl(&composed, name);
     }
 }
 
@@ -638,4 +703,16 @@ fn embedded_template_shaders_pass_strict_wgsl_validation() {
 #[cfg(test)]
 fn parse_manifest_json(manifest_json: &str) -> super::manifest::TemplateManifest {
     serde_json::from_str(manifest_json).expect("embedded template manifest JSON parses")
+}
+
+#[cfg(test)]
+fn validate_embedded_wgsl(shader: &str, name: &str) {
+    let module = naga::front::wgsl::parse_str(shader)
+        .unwrap_or_else(|err| panic!("'{name}' WGSL parse error: {err}"));
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::default(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|err| panic!("'{name}' WGSL validation error: {err}"));
 }
