@@ -6,6 +6,15 @@ landscape, portrait or square format.
 
 ## Template previews
 
+<details>
+<summary>Watch all six templates in motion (10 seconds, silent loop)</summary>
+
+<p align="center">
+  <img src="docs/previews/motion.webp" width="512" alt="Ridges rise, a satin ribbon twists, lettering contracts, ink swirls, dunes split and a glass ring turns in time with the same recording">
+</p>
+
+</details>
+
 Each screenshot shows the same recording at 3.9 seconds. Pass the name below
 an image to `-t` to try that template.
 
@@ -16,27 +25,27 @@ an image to `-t` to try that template.
       <code>ink_flow</code>
     </td>
     <td align="center" width="50%">
-      <img src="docs/previews/living_membrane.webp" alt="A suspended coral membrane folding against a dark background"><br>
+      <img src="docs/previews/living_membrane.webp" alt="A twisted coral satin ribbon with bright folds on a dark background"><br>
       <code>living_membrane</code>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/previews/spectral_relief.webp" alt="Blue and graphite contours tracing a relief of the recent spectrum"><br>
+      <img src="docs/previews/spectral_relief.webp" alt="A field of cobalt ridges receding into fine contour lines"><br>
       <code>spectral_relief</code>
     </td>
     <td align="center" width="50%">
-      <img src="docs/previews/granular_sculpture.webp" alt="A rose-colored mound with bright grains scattering from its ridges"><br>
+      <img src="docs/previews/granular_sculpture.webp" alt="Two rose-colored dunes joined by a narrow ridge and a spray of grains"><br>
       <code>granular_sculpture</code>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/previews/kinetic_poster.webp" alt="Korean and Latin poster lettering above an orange disk and thin orbit"><br>
+      <img src="docs/previews/kinetic_poster.webp" alt="Korean and Latin lettering over a vermilion band with three folded marks below"><br>
       <code>kinetic_poster</code>
     </td>
     <td align="center" width="50%">
-      <img src="docs/previews/refractive_object.webp" alt="A translucent sea-green glass form bending the studio lights"><br>
+      <img src="docs/previews/refractive_object.webp" alt="A tilted sea-green glass ring refracting the studio lights"><br>
       <code>refractive_object</code>
     </td>
   </tr>
@@ -191,18 +200,19 @@ Both paths replace the destination only after successful completion. Active vide
 
 ## Templates
 
-The default remains `frequency_bars`. The six new templates work in portrait
-and landscape. They respond to both immediate audio events and slower changes
-in energy. Each has its own palette and runs without post-processing by default.
+The default remains `frequency_bars`. The six templates below work in portrait
+and landscape. Short sounds trigger an immediate movement followed by a slower
+response. Sustained notes keep the scene moving between attacks. Each template
+has its own palette and runs without post-processing by default.
 
 | Template | Visual | Main controls (`--param`) |
 | --- | --- | --- |
-| `spectral_relief` | Sound-history terrain and fine contours | `history_seconds`, `relief`, `contours` |
-| `living_membrane` | Folded, translucent silk with local ripples | `tension`, `folds`, `translucency` |
-| `refractive_object` | A glass-like sculptural form with studio lighting | `ior`, `deformation`, `dispersion` |
-| `granular_sculpture` | A coherent sand surface with locally dispersed grains | `grain_density`, `sculpture_scale`, `dispersion` |
-| `kinetic_poster` | Animated typography using the title or filename | `motion`, `weight` |
-| `ink_flow` | Persistent pigment advection and diffusion | `density`, `relief` |
+| `spectral_relief` | Ridges rise on attacks and recede into the recent spectrum | `history_seconds`, `relief`, `contours` |
+| `living_membrane` | Waves travel along a twisting satin ribbon | `tension`, `folds`, `translucency` |
+| `refractive_object` | A rotating glass ring opens with the bass | `ior`, `deformation`, `dispersion` |
+| `granular_sculpture` | Two dunes split, trade sprays of grains and rejoin | `grain_density`, `sculpture_scale`, `dispersion` |
+| `kinetic_poster` | Lettering contracts and shifts over a sliding band of color | `motion`, `weight` |
+| `ink_flow` | Pigment surges outward and folds back into swirling currents | `density`, `relief` |
 
 Choose `ivory`, `dusk`, `ember`, `lagoon` or `mono` with `--palette`. Custom palettes contain
 three sRGB hex colors in background, foreground, accent order. The renderer
@@ -222,8 +232,9 @@ The poster uses `--title`, or the input filename without its extension, as its
 main text. Existing font options apply. It preserves grapheme clusters and
 explicit line breaks, fits the title once, and animates the resulting GPU mask.
 The poster replaces the corner title. Use `--param motion=0` for a static layout
-or `--param weight=2` to expand the strokes by two mask pixels. Time and
-subtitles remain separate overlays. A title that cannot fit produces an error.
+or `--param weight=2` for two mask pixels of base stroke expansion. Attacks can
+thicken the strokes up to four pixels. Time and subtitles remain separate
+overlays. A title that cannot fit produces an error.
 
 See [the visual authoring guide](docs/visuals.md) for shader bindings, effect
 recipes, state handling, and the difference between procedural materials and
