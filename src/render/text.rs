@@ -113,7 +113,7 @@ impl TextOverlay {
         outline_color: [u8; 4],
         outline_width: u32,
     ) {
-        let radius = outline_width as i32;
+        let radius = outline_width.min(i32::MAX as u32) as i32;
         if radius > 0 && outline_color[3] > 0 {
             let offsets = [
                 (-radius, -radius),
@@ -126,16 +126,15 @@ impl TextOverlay {
                 (radius, radius),
             ];
             for (offset_x, offset_y) in offsets {
-                let outline_x = offset_coordinate(x, offset_x);
-                let outline_y = offset_coordinate(y, offset_y);
-                self.composite(
+                self.composite_at(
                     batch,
                     width,
                     height,
                     text,
-                    outline_x,
-                    outline_y,
+                    (x as i32).saturating_add(offset_x),
+                    (y as i32).saturating_add(offset_y),
                     outline_color,
+                    width,
                 );
             }
         }
@@ -157,33 +156,64 @@ impl TextOverlay {
         color: [u8; 4],
         max_x: u32,
     ) {
+        self.composite_at(batch, width, height, text, x as i32, y as i32, color, max_x);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn composite_at(
+        &self,
+        batch: &mut OverlayBatch,
+        width: u32,
+        height: u32,
+        text: &str,
+        x: i32,
+        y: i32,
+        color: [u8; 4],
+        max_x: u32,
+    ) {
         if color[3] == 0 {
             return;
         }
         let right = max_x.min(width);
-        let mut cursor_x = x as f32;
-        for ch in text.chars() {
-            let glyph_x = cursor_x.round() as u32;
-            if glyph_x >= right {
-                break;
-            }
-
-            let RasterizedGlyph { metrics, bitmap } = self.rasterize_with_fallback(ch);
-            cursor_x += metrics.advance_width;
-            if bitmap.is_empty() {
-                continue;
-            }
-            let glyph_y = y as i32 + self.font_size as i32 - metrics.height as i32 - metrics.ymin;
+        self.visit_glyphs(text, x, y, |[glyph_x, glyph_y], glyph| {
+            let RasterizedGlyph { metrics, bitmap } = glyph;
+            // Retain the signed bitmap origin and full mask stride. The
+            // batch clips the left edge without shifting the glyph bitmap.
+            let visible_width =
+                (i64::from(right) - i64::from(glyph_x)).clamp(0, metrics.width as i64) as u32;
             batch.push(
                 [width, height],
-                [glyph_x as i32, glyph_y],
-                [
-                    (metrics.width as u32).min(right - glyph_x),
-                    metrics.height as u32,
-                ],
+                [glyph_x, glyph_y],
+                [visible_width, metrics.height as u32],
                 color,
                 Some((bitmap, metrics.width as u32)),
             );
+        });
+    }
+
+    /// Position coverage masks relative to a pen origin. A glyph's bitmap
+    /// bearing is independent of its advance, including negative bearings.
+    fn visit_glyphs(
+        &self,
+        text: &str,
+        x: i32,
+        y: i32,
+        mut visit: impl FnMut([i32; 2], RasterizedGlyph),
+    ) {
+        let mut cursor = 0.0f32;
+        for ch in text.chars() {
+            let glyph = self.rasterize_with_fallback(ch);
+            let glyph_x = x
+                .saturating_add(cursor.round() as i32)
+                .saturating_add(glyph.metrics.xmin);
+            let glyph_y = y
+                .saturating_add(self.font_size as i32)
+                .saturating_sub(glyph.metrics.height as i32)
+                .saturating_sub(glyph.metrics.ymin);
+            cursor += glyph.metrics.advance_width;
+            if !glyph.bitmap.is_empty() {
+                visit([glyph_x, glyph_y], glyph);
+            }
         }
     }
 
@@ -205,11 +235,16 @@ impl TextOverlay {
 
     /// Measure the width of rendered text in pixels.
     pub fn measure_width(&self, text: &str) -> u32 {
-        let mut width = 0.0f32;
+        self.advance_x(text, 0.0).ceil() as u32
+    }
+
+    /// Advance a pen without rounding between runs. Subtitle word boundaries
+    /// use the same per-character accumulation as the complete glyph run.
+    pub fn advance_x(&self, text: &str, mut x: f32) -> f32 {
         for ch in text.chars() {
-            width += self.rasterize_with_fallback(ch).metrics.advance_width;
+            x += self.rasterize_with_fallback(ch).metrics.advance_width;
         }
-        width.ceil() as u32
+        x
     }
 
     fn rasterize_with_fallback(&self, ch: char) -> RasterizedGlyph {
@@ -253,20 +288,11 @@ impl TextOverlay {
     }
 }
 
-#[cfg(feature = "subtitles")]
-fn offset_coordinate(value: u32, offset: i32) -> u32 {
-    if offset < 0 {
-        value.saturating_sub(offset.unsigned_abs())
-    } else {
-        value.saturating_add(offset as u32)
-    }
-}
-
 pub fn load_font_from_url(url: &str) -> Result<Vec<u8>> {
     let google_family = detect_google_fonts_family(url);
 
-    let (body, content_type) = download_url_bytes(url)
-        .with_context(|| format!("Failed to download font URL: {url}"))?;
+    let (body, content_type) =
+        download_url_bytes(url).with_context(|| format!("Failed to download font URL: {url}"))?;
 
     if is_font_like_resource(&body, content_type.as_deref(), url) {
         return Ok(body);
@@ -283,8 +309,10 @@ pub fn load_font_from_url(url: &str) -> Result<Vec<u8>> {
 
     if is_css_like(&body, content_type.as_deref()) {
         if let Some(resolved_url) = find_ttf_font_url(&urls, url) {
-            let (ttf_body, resolved_type) = download_url_bytes(&resolved_url)
-                .with_context(|| format!("Failed to download font from resolved URL: {resolved_url}"))?;
+            let (ttf_body, resolved_type) =
+                download_url_bytes(&resolved_url).with_context(|| {
+                    format!("Failed to download font from resolved URL: {resolved_url}")
+                })?;
             if is_font_like_resource(&ttf_body, resolved_type.as_deref(), &resolved_url) {
                 return Ok(ttf_body);
             }
@@ -292,8 +320,10 @@ pub fn load_font_from_url(url: &str) -> Result<Vec<u8>> {
         }
     } else if !urls.is_empty() {
         if let Some(resolved_url) = find_ttf_font_url(&urls, url) {
-            let (ttf_body, resolved_type) = download_url_bytes(&resolved_url)
-                .with_context(|| format!("Failed to download font from resolved URL: {resolved_url}"))?;
+            let (ttf_body, resolved_type) =
+                download_url_bytes(&resolved_url).with_context(|| {
+                    format!("Failed to download font from resolved URL: {resolved_url}")
+                })?;
             if is_font_like_resource(&ttf_body, resolved_type.as_deref(), &resolved_url) {
                 return Ok(ttf_body);
             }
@@ -395,7 +425,10 @@ fn is_css_like(body: &[u8], content_type: Option<&str>) -> bool {
 
     let text: Cow<str> = String::from_utf8_lossy(body);
     let lower = text.to_ascii_lowercase();
-    lower.contains("@font-face") || lower.contains("url(") || lower.contains("woff2") || lower.contains("format('woff2')")
+    lower.contains("@font-face")
+        || lower.contains("url(")
+        || lower.contains("woff2")
+        || lower.contains("format('woff2')")
 }
 
 fn is_font_like_resource(body: &[u8], content_type: Option<&str>, url: &str) -> bool {
@@ -405,7 +438,10 @@ fn is_font_like_resource(body: &[u8], content_type: Option<&str>, url: &str) -> 
 
     if let Some(content_type) = content_type {
         let ct = content_type.to_ascii_lowercase();
-        if ct.contains("font/") || ct.contains("application/font") || ct.contains("application/octet-stream") {
+        if ct.contains("font/")
+            || ct.contains("application/font")
+            || ct.contains("application/octet-stream")
+        {
             return true;
         }
     }
@@ -424,12 +460,7 @@ fn is_font_signature(body: &[u8]) -> bool {
 
     matches!(
         &body[0..4],
-        b"\x00\x01\x00\x00" |
-        b"true" |
-        b"OTTO" |
-        b"ttcf" |
-        b"wOFF" |
-        b"wOF2"
+        b"\x00\x01\x00\x00" | b"true" | b"OTTO" | b"ttcf" | b"wOFF" | b"wOF2"
     )
 }
 
@@ -484,7 +515,9 @@ fn fetch_google_fonts_from_repo(family: &str) -> Result<Option<Vec<u8>>> {
             }
         };
 
-        if is_css_like(&body, content_type.as_deref()) || is_zip_like(&body, content_type.as_deref()) {
+        if is_css_like(&body, content_type.as_deref())
+            || is_zip_like(&body, content_type.as_deref())
+        {
             continue;
         }
 
@@ -513,19 +546,13 @@ fn google_font_repo_candidates(family: &str) -> Vec<String> {
         for suffix in suffixes {
             urls.push(format!(
                 "https://raw.githubusercontent.com/google/fonts/main/ofl/{}/{}{}.{}",
-                folder,
-                stem,
-                suffix,
-                ext
+                folder, stem, suffix, ext
             ));
         }
 
         urls.push(format!(
             "https://raw.githubusercontent.com/google/fonts/main/ofl/{}/{}{}.{}",
-            folder,
-            stem,
-            wght_suffix,
-            ext
+            folder, stem, wght_suffix, ext
         ));
     }
 
@@ -551,7 +578,16 @@ fn google_font_noto_cjk_candidates(family: &str) -> Vec<String> {
         _ => return Vec::new(),
     };
 
-    let weights = ["", "-Regular", "-Thin", "-Light", "-Medium", "-DemiLight", "-Bold", "-Black"];
+    let weights = [
+        "",
+        "-Regular",
+        "-Thin",
+        "-Light",
+        "-Medium",
+        "-DemiLight",
+        "-Bold",
+        "-Black",
+    ];
     let exts = ["otf", "ttf"];
 
     let mut urls = Vec::new();
@@ -596,12 +632,10 @@ fn google_font_family_stem(family: &str) -> String {
 
 fn fetch_google_fonts_archive(family: &str) -> Result<Vec<u8>> {
     let family_query = family.replace(' ', "+");
-    let google_download_url = format!(
-        "https://fonts.google.com/download?family={}",
-        family_query
-    );
-    let (body, content_type) = download_url_bytes(&google_download_url)
-        .with_context(|| format!("Failed to download Google Fonts archive: {google_download_url}"))?;
+    let google_download_url = format!("https://fonts.google.com/download?family={}", family_query);
+    let (body, content_type) = download_url_bytes(&google_download_url).with_context(|| {
+        format!("Failed to download Google Fonts archive: {google_download_url}")
+    })?;
 
     if is_zip_like(&body, content_type.as_deref()) {
         return Ok(body);
@@ -618,8 +652,9 @@ fn fetch_google_fonts_archive(family: &str) -> Result<Vec<u8>> {
         } else {
             join_with_base(&google_download_url, &candidate)
         };
-        let (archive, archive_ct) = download_url_bytes(&url)
-            .with_context(|| format!("Failed to download zip archive from Google Fonts page: {url}"))?;
+        let (archive, archive_ct) = download_url_bytes(&url).with_context(|| {
+            format!("Failed to download zip archive from Google Fonts page: {url}")
+        })?;
         if is_zip_like(&archive, archive_ct.as_deref()) {
             return Ok(archive);
         }
@@ -659,7 +694,8 @@ fn is_zip_url(url: &str) -> bool {
 
 fn extract_font_from_zip(bytes: &[u8], family: &str) -> Result<Option<Vec<u8>>> {
     let reader = Cursor::new(bytes);
-    let mut archive = zip::ZipArchive::new(reader).context("Downloaded file is not a valid zip archive")?;
+    let mut archive =
+        zip::ZipArchive::new(reader).context("Downloaded file is not a valid zip archive")?;
 
     let mut fallback = None;
     let preferred_family = family.to_ascii_lowercase();
@@ -697,7 +733,9 @@ fn extract_css_urls(css: &str) -> Vec<String> {
         let Some(end_rel) = find_subslice(after, b")") else {
             break;
         };
-        let mut token = String::from_utf8_lossy(&after[..end_rel]).trim().to_string();
+        let mut token = String::from_utf8_lossy(&after[..end_rel])
+            .trim()
+            .to_string();
         token = token.trim_matches(&['"', '\''][..]).to_string();
         token = token.trim_end_matches(',').to_string();
         if !token.is_empty() {
@@ -710,7 +748,9 @@ fn extract_css_urls(css: &str) -> Vec<String> {
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 fn is_ttf_or_otf_url(url: &str) -> bool {
@@ -730,7 +770,10 @@ fn is_absolute_url(url: &str) -> bool {
 }
 
 fn join_with_base(base_url: &str, relative_url: &str) -> String {
-    if relative_url.is_empty() || relative_url.starts_with("http://") || relative_url.starts_with("https://") {
+    if relative_url.is_empty()
+        || relative_url.starts_with("http://")
+        || relative_url.starts_with("https://")
+    {
         return relative_url.to_string();
     }
     if relative_url.starts_with("//") {
@@ -846,4 +889,157 @@ fn find_system_font() -> Option<PathBuf> {
         .map(Path::new)
         .find(|p| p.exists())
         .map(Path::to_path_buf)
+}
+
+#[cfg(test)]
+pub(crate) fn render_test_batch(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    batch: &mut OverlayBatch,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>> {
+    use super::overlay::OverlayRenderer;
+    use wgpu::util::DeviceExt;
+
+    let texture = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some("text_test"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        },
+        Default::default(),
+        &[0, 0, 0, 255].repeat((width * height) as usize),
+    );
+    let view = texture.create_view(&Default::default());
+    let mut overlays = OverlayRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm)?;
+    let mut encoder = device.create_command_encoder(&Default::default());
+    overlays.draw(device, queue, &mut encoder, &view, batch)?;
+    let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let output = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("text_test_readback"),
+        size: u64::from(stride) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &output,
+            layout: wgpu::TexelCopyBufferLayout {
+                bytes_per_row: Some(stride),
+                ..Default::default()
+            },
+        },
+        texture.size(),
+    );
+    let submission = queue.submit([encoder.finish()]);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let slice = output.slice(..);
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = sender.send(result);
+    });
+    device.poll(wgpu::PollType::Wait {
+        submission_index: Some(submission),
+        timeout: Some(Duration::from_secs(10)),
+    })?;
+    receiver.try_recv()??;
+    let mapped = slice.get_mapped_range()?;
+    let pixels = mapped
+        .chunks_exact(stride as usize)
+        .flat_map(|row| row[..(width * 4) as usize].iter().copied())
+        .collect();
+    drop(mapped);
+    output.unmap();
+    Ok(pixels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn embedded_overlay() -> TextOverlay {
+        TextOverlay {
+            fonts: vec![load_embedded_font()],
+            font_size: 48.0,
+            glyph_cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    #[test]
+    fn glyph_positions_include_bearings_and_preserve_signed_origins() {
+        let overlay = embedded_overlay();
+        let mut positioned = Vec::new();
+        overlay.visit_glyphs(".i", -12, -4, |origin, glyph| {
+            positioned.push((origin, glyph.metrics));
+        });
+        let dot = overlay.fonts[0].metrics('.', 48.0);
+        let i = overlay.fonts[0].metrics('i', 48.0);
+        assert!(dot.xmin > 0);
+        assert_eq!(positioned[0].0[0], -12 + dot.xmin);
+        assert_eq!(
+            positioned[1].0[0],
+            -12 + dot.advance_width.round() as i32 + i.xmin
+        );
+        assert_eq!(positioned[0].0[1], -4 + 48 - dot.height as i32 - dot.ymin);
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter"]
+    fn gpu_places_and_clips_glyph_coverage_at_its_bearing() -> Result<()> {
+        let gpu = crate::render::gpu::GpuContext::new(None)?;
+        let overlay = embedded_overlay();
+        let (metrics, bitmap) = overlay.fonts[0].rasterize('.', 48.0);
+        let mut batch = OverlayBatch::default();
+        overlay.composite(&mut batch, 64, 64, ".", 0, 0, [255; 4]);
+        let pixels = render_test_batch(&gpu.device, &gpu.queue, &mut batch, 64, 64)?;
+        for y in 0..64 {
+            for x in 0..64 {
+                let local_x = x as i32 - metrics.xmin;
+                let local_y = y as i32 - (48 - metrics.height as i32 - metrics.ymin);
+                let expected = if local_x >= 0
+                    && local_y >= 0
+                    && local_x < metrics.width as i32
+                    && local_y < metrics.height as i32
+                {
+                    bitmap[local_y as usize * metrics.width + local_x as usize]
+                } else {
+                    0
+                };
+                assert!(pixels[(y * 64 + x) * 4].abs_diff(expected) <= 1);
+            }
+        }
+
+        // A three-pixel bitmap with a negative bearing straddles x=0. Its
+        // retained origin must select the second coverage byte at the edge.
+        overlay.glyph_cache.borrow_mut().insert(
+            'X',
+            RasterizedGlyph {
+                metrics: Metrics {
+                    xmin: -1,
+                    ymin: 47,
+                    width: 3,
+                    height: 1,
+                    advance_width: 3.0,
+                    ..Default::default()
+                },
+                bitmap: Rc::from([32, 128, 224]),
+            },
+        );
+        overlay.composite_clipped(&mut batch, 64, 64, "X", 0, 0, [255; 4], 1);
+        let pixels = render_test_batch(&gpu.device, &gpu.queue, &mut batch, 64, 64)?;
+        assert!(pixels[0].abs_diff(128) <= 1);
+        assert_eq!(pixels[4], 0);
+        Ok(())
+    }
 }
