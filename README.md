@@ -124,7 +124,7 @@ the config file's CRF and reject an explicit `--crf`.
 FFmpeg is still required. For direct Metal output it encodes the source audio
 as AAC concurrently, then combines the two compressed tracks without
 re-encoding. Allow space for the temporary compressed tracks and final MP4.
-Both paths replace the destination only after successful completion.
+Both paths replace the destination only after successful completion. Active video and subtitle destinations must be distinct from source audio, input subtitles, and one another. Subtitle export also uses atomic replacement, so a failed write preserves an existing SRT.
 
 ## Templates
 
@@ -148,7 +148,11 @@ Classic equalizer bars with log frequency mapping
 Audio-reactive fractal kaleidoscope
 
 ### spectrogram
-Scrolling time-frequency heatmap
+Scrolling time-frequency heatmap with retained FFT history. The newest frame is
+at the right edge. `--param scroll_speed=1.0` shows five seconds; lower values
+show a longer window, up to fifty seconds at 0.1. History uses a bounded GPU
+texture (at most 8192 frames), so high frame rates may shorten the visible window.
+Spectrum frequency axes use the decoded audio sample rate.
 
 ### all
 Cycle through all templates, equal duration each.
@@ -182,7 +186,7 @@ sonica audio.wav --effects "film_grain:0.4,bloom"
 sonica audio.wav --effects "crt:0.6"
 ```
 
-When `--effects` is not specified, each template uses its own default effects.
+When `--effects` is not specified, each template uses its own default effects, including while cycling with `-t all`. An explicit effect list applies to every template. A strength of zero preserves the input pixels.
 
 ## Subtitles
 
@@ -206,11 +210,17 @@ sonica audio.wav --write-subtitles draft.srt --transcribe-only --subtitle-lang k
 sonica audio.wav --subtitle-file corrected.srt -o output.mp4
 ```
 
-Available models: `tiny`, `base`, `small`, `medium`, `large` (and `.en` English-only variants). Models are cached at `~/.cache/sonica/models/` after first download.
+Available models: `tiny`, `base`, `small`, `medium`, `large` (and `.en` English-only variants for tiny through medium). Models use the platform cache directory: `~/Library/Caches/sonica/models/` on macOS and `~/.cache/sonica/models/` on Linux. Concurrent first runs publish complete model files atomically.
 
 On macOS, subtitle-enabled builds use Metal acceleration for Whisper inference automatically.
 
-Subtitles use a high-contrast semi-transparent background and outline at the bottom center of the video. Font size and line wrapping can be adjusted with `--subtitle-font-size` and `--subtitle-max-chars`. Use `--subtitle-font`, `--subtitle-font-url`, or `--subtitle-font-family` to override the title font for subtitles only. Background and dim-text opacity, text/highlight/outline colors, outline width, bottom margin, and karaoke highlighting are also configurable.
+Subtitles use a high-contrast semi-transparent background and outline at the bottom center of the video. Font size and line wrapping can be adjusted with `--subtitle-font-size` and `--subtitle-max-chars`. Use `--subtitle-font`, `--subtitle-font-url`, or `--subtitle-font-family` to override the title font for subtitles only. Background and dim-text opacity, text/highlight/outline colors, outline width, bottom margin, and karaoke highlighting are also configurable. Font size must be finite, positive, and at most 1024 pixels.
+
+Long captions wrap at grapheme boundaries and paginate to fit the video height.
+Timed captions turn pages with the spoken words; SRT captions distribute their
+cue duration across pages by text length. If even one complete glyph line cannot
+fit, Sonica stops before encoding and asks for a smaller font, outline or margin.
+The requested font size is never silently reduced. Multi-page captions also require at least one video frame per page; if their timing is too short, increase the frame rate or cue duration, or use a smaller font.
 
 ## CLI Reference
 
@@ -279,7 +289,13 @@ sonica audio.wav -t kaleidoscope --param symmetry=8,zoom=2.0
 sonica audio.wav -t particle_burst --param particle_count=500
 ```
 
-Use `--list-templates` to see available templates. Check each template's `manifest.json` for parameter definitions.
+Use `--list-templates` to see available templates. Check each template's `manifest.json` for parameter definitions. Parameters must use `KEY=VALUE` syntax.
+
+Custom templates can be selected by an absolute or relative directory path.
+Named templates are searched in the current directory's `templates/` first,
+then installed/source assets, and finally embedded templates. Each directory
+contains `manifest.json` and its fragment shader. Compute shader manifests are
+rejected until compute dispatch is supported.
 
 ## Configuration File
 
@@ -290,7 +306,7 @@ Sonica loads config from the first file found in this order:
 3. `~/.config/sonica/config.toml` (global, works on all platforms)
 4. Platform-specific config dir (`~/Library/Application Support` on macOS)
 
-CLI flags always take priority over config values. See `sonica.toml.example` for a full annotated example.
+CLI flags always take priority over config values. Selecting any one of `--font`, `--font-url`, or `--font-family` replaces the configured title font source as a group; the subtitle font options behave the same way. See `sonica.toml.example` for a full annotated example.
 
 ```toml
 effects = ["bloom", "vignette"]
@@ -302,7 +318,8 @@ fps = 60
 crf = 15
 codec = "libx264"
 font = "/path/to/NotoSansKR-Regular.otf"
-font_url = "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/SubsetOTF/KR/NotoSansKR-Regular.otf"
+# Or use font_url instead of font:
+# font_url = "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/SubsetOTF/KR/NotoSansKR-Regular.otf"
 
 [audio]
 smoothing = 0.9
@@ -318,7 +335,7 @@ For Korean text, use a font that includes CJK glyphs (for example `NotoSansKR-Re
 
 ## Supported Audio Formats
 
-WAV, MP3, FLAC, OGG/Vorbis, and AAC are decoded directly via [symphonia](https://github.com/pdeljanov/Symphonia). Unsupported codecs and containers, including WebM/Opus, automatically fall back to FFmpeg decoding.
+WAV, MP3, FLAC, OGG/Vorbis, and AAC are decoded directly via [symphonia](https://github.com/pdeljanov/Symphonia). Unsupported codecs and containers, including WebM/Opus, automatically fall back to FFmpeg decoding. Analysis, transcription, and the encoded soundtrack all use the first audio track, even when a container marks another track as the default. Local input paths are normalized before invoking FFmpeg.
 
 ## How It Works
 

@@ -67,10 +67,18 @@ All templates and shared shaders (`shaders/common.wgsl`) are embedded in the bin
 
 ### Shader Contract
 
-All templates receive the same bind group layout:
-- `@group(0) @binding(0)` — `FrameUniforms` (uniform buffer, 16 floats)
+All templates receive these baseline bindings; history is opt-in:
+- `@group(0) @binding(0)` — `FrameUniforms` (64-byte uniform buffer)
 - `@group(0) @binding(1)` — `array<f32>` FFT magnitude bins (storage, read-only)
 - `@group(0) @binding(2)` — `array<f32>` waveform samples (storage, read-only)
+- With `"fft_history": true` in the manifest, `@group(0) @binding(3)` —
+  `texture_2d<f32>` FFT history (R32Float, unfilterable). Columns are FFT bins;
+  row `frame % textureDimensions(history).y` is the current frame. Only rows
+  at or before the current frame and within the ring capacity are valid.
+
+`FrameUniforms` remains 64 bytes. Its final float is now `sample_rate`, the
+sample rate of the decoded PCM; map FFT bins using its Nyquist frequency.
+The history ring is updated even while another template is active.
 
 The vertex shader uses a fullscreen triangle trick: `draw(0..3, 0..1)` with no vertex buffer, vertex positions computed from `vertex_index`.
 
@@ -97,7 +105,7 @@ Available effects: `bloom`, `chromatic_aberration`, `vignette`, `film_grain`, `c
 
 Preset `crt` expands to: scanlines + chromatic_aberration + vignette + film_grain + color_grading
 
-When no `--effects` flag is given, the template's `default_effects` from `manifest.json` are used.
+When no `--effects` flag is given, each template's own `default_effects` from `manifest.json` are used, including during `-t all`. Multiple templates share scratch textures and use an independent encoder target to avoid input/output aliasing between chains of different lengths. Zero-strength effects preserve input pixels.
 
 ## Audio Analysis Pipeline
 
@@ -128,16 +136,16 @@ Enabled via `--features subtitles`. Uses whisper.cpp (via whisper-rs) for local 
 4. Group words into subtitle cues by timing gaps (>500ms), punctuation, and max char limit
 5. Merge short cues (<800ms) with neighbors
 6. In render loop: binary search for active cue at each frame's timestamp
-7. Render text on semi-transparent black background, centered at bottom
+7. Wrap by grapheme and pixel width, paginate to the viewport height, and render on a semi-transparent background centered at the bottom. Validate actual glyph bounds before encoding.
 
 ### Model Management
-- Known model names: `tiny`, `base`, `small`, `medium`, `large` (and `.en` variants)
-- Models cached at `~/.cache/sonica/models/`
+- Known model names: `tiny`, `base`, `small`, `medium`, `large` (and `.en` variants through `medium`)
+- Models cached in the platform cache directory (`~/Library/Caches/sonica/models/` on macOS, `~/.cache/sonica/models/` on Linux)
 - Auto-downloaded from HuggingFace (`ggerganov/whisper.cpp`) on first use via `hf-hub`
 - Can also specify a direct file path to a ggml model
 
 ### Key Structs
-- `WordSegment { text, start_time, end_time }` — whisper output
+- `TimedWord { text, start_time, end_time }` — whisper output
 - `SubtitleCue { text, start_time, end_time }` — grouped phrase/sentence
 - `SubtitleRenderer` — owns cues + TextOverlay, renders per-frame
 - `WhisperTranscriber` — wraps WhisperContext, handles resampling + transcription
@@ -168,7 +176,9 @@ Keep GPU work pipelined. Avoid per-frame blocking device waits. Use short
 non-blocking polls and consume completions in submission order. Two copies
 can be pending in the FFmpeg path. Aligned frames transfer a third staging
 buffer to the writer, and padded frames use two reusable packed vectors.
-The Metal path queues up to three frames. Hold the CoreVideo references
+Smoothing retains the original and output FFT histories plus one backward
+state; waveform buffers are moved into the output. Beat lookup advances a
+monotonic cursor. The Metal path queues up to three frames. Hold the CoreVideo references
 through GPU completion even on early errors.
 
 Run the full pipeline tests with a GPU, FFmpeg and ffprobe available.
@@ -180,7 +190,7 @@ cargo test --release --locked --features subtitles -- --include-ignored
 
 ## Not Yet Implemented
 
-- Compute shader dispatch: `ComputePipelineWrapper` and bind group layout exist, but the render loop has a TODO stub for creating compute bind groups and dispatching workgroups. Templates with `compute` shader in manifest will load the pipeline but not execute it.
+- Compute shader dispatch is not implemented. Templates declaring a `compute` shader are rejected with a clear error before GPU pipeline creation.
 
 ## Conventions
 

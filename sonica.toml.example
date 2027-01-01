@@ -25,6 +25,7 @@ crf = 18
 # "h264_videotoolbox" selects the FFmpeg path on macOS.
 codec = "libx264"
 
+# Select only one font source. Any CLI font source replaces this whole group.
 # Font file path for title/time overlay (TTF/OTF)
 # font = "/System/Library/Fonts/Supplemental/NotoSansCJK-Regular.ttc"
 
@@ -43,15 +44,16 @@ smoothing = 0.85
 # Enable subtitles at runtime with the --subtitles CLI flag.
 [subtitle]
 # Whisper model name or file path (default: "base")
-# Names: "tiny", "base", "small", "medium", "large" (and ".en" variants)
-# Models are auto-downloaded to ~/.cache/sonica/models/ on first use.
+# Names: "tiny", "base", "small", "medium", "large" (".en" variants through "medium")
+# Models are auto-downloaded to the platform cache on first use.
+# macOS: ~/Library/Caches/sonica/models/; Linux: ~/.cache/sonica/models/
 # whisper_model = "base"
 
 # Subtitle language, ISO 639-1 (e.g. "en", "ko", "ja")
 # Omit to let Whisper auto-detect the language.
 # language = "en"
 
-# Subtitle font size in pixels (default: 48.0)
+# Subtitle font size in pixels (finite, positive, at most 1024; default: 48.0)
 # font_size = 48.0
 
 # Maximum characters per subtitle line before wrapping (default: 42)
