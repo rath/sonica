@@ -40,14 +40,17 @@ cargo build --release --features subtitles
 ## Usage
 
 ```bash
-# Basic — generates output.mp4 with frequency bars + default effects
+# Basic — generates output.mp4 using frequency_bars
 sonica audio.wav
 
-# Specify output and template
-sonica audio.wav -o visualizer.mp4 -t circular_spectrum
+# Turn recent sound into a contour map
+sonica audio.wav -o relief.mp4 -t spectral_relief --palette ivory
 
-# Cycle through all templates (equal duration each)
-sonica audio.wav -t all --effects crt
+# Animate an existing title as part of the image
+sonica audio.wav -o poster.mp4 -t kinetic_poster --title "FORM IN MOTION"
+
+# Cycle through all templates, aligning cuts to nearby musical changes
+sonica audio.wav -t all
 
 # CRT retro style
 sonica audio.wav --effects crt
@@ -104,8 +107,9 @@ sonica audio.wav --write-subtitles draft.srt --transcribe-only --subtitle-lang k
 # Render a corrected SRT file
 sonica audio.wav -o output.mp4 --subtitle-file corrected.srt
 
-# List available templates
+# List the installed templates, effects and presets
 sonica --list-templates
+sonica --list-effects
 ```
 
 ## Choosing an encoder
@@ -127,6 +131,46 @@ re-encoding. Allow space for the temporary compressed tracks and final MP4.
 Both paths replace the destination only after successful completion. Active video and subtitle destinations must be distinct from source audio, input subtitles, and one another. Subtitle export also uses atomic replacement, so a failed write preserves an existing SRT.
 
 ## Templates
+
+The default remains `frequency_bars`. The six new templates work in portrait
+and landscape. They respond to both immediate audio events and slower changes
+in energy. Each has its own palette and runs without post-processing by default.
+
+| Template | Visual | Main controls (`--param`) |
+| --- | --- | --- |
+| `spectral_relief` | Sound-history terrain and fine contours | `history_seconds`, `relief`, `contours` |
+| `living_membrane` | Folded, translucent silk with local ripples | `tension`, `folds`, `translucency` |
+| `refractive_object` | A glass-like sculptural form with studio lighting | `ior`, `deformation`, `dispersion` |
+| `granular_sculpture` | A coherent sand surface with locally dispersed grains | `grain_density`, `sculpture_scale`, `dispersion` |
+| `kinetic_poster` | Animated typography using the title or filename | `motion`, `weight` |
+| `ink_flow` | Persistent pigment advection and diffusion | `density`, `relief` |
+
+Choose `ivory`, `dusk`, `ember`, `lagoon` or `mono` with `--palette`. Custom palettes contain
+three sRGB hex colors in background, foreground, accent order. The renderer
+converts them to linear RGB. An explicit palette also controls palette-aware
+effects on classic templates. `--seed` defaults to 7.
+
+```sh
+sonica audio.wav -t spectral_relief --param contours=24,history_seconds=8
+sonica audio.wav -t living_membrane --palette dusk --effects glass:0.4
+sonica audio.wav -t kinetic_poster --title "FORM IN MOTION" --palette ember
+sonica audio.wav -t ink_flow --seed 23 --width 1080 --height 1920
+sonica audio.wav -t refractive_object --param ior=1.6,dispersion=0.5
+sonica audio.wav -t granular_sculpture --palette "#F3EFE6,#192A3A,#365BD8"
+```
+
+The poster uses `--title`, or the input filename without its extension, as its
+main text. Existing font options apply. It preserves grapheme clusters and
+explicit line breaks, fits the title once, and animates the resulting GPU mask.
+The poster replaces the corner title. Use `--param motion=0` for a static layout
+or `--param weight=2` to expand the strokes by two mask pixels. Time and
+subtitles remain separate overlays. A title that cannot fit produces an error.
+
+See [the visual authoring guide](docs/visuals.md) for shader bindings, effect
+recipes, state handling, and the difference between procedural materials and
+persistent simulations.
+
+### Classic templates
 
 ### circular_spectrum
 Radial spectrum analyzer with beat-reactive radius
@@ -155,7 +199,7 @@ texture (at most 8192 frames), so high frame rates may shorten the visible windo
 Spectrum frequency axes use the decoded audio sample rate.
 
 ### all
-Cycle through all templates, equal duration each.
+Cycle through all templates. Cuts start from equal divisions and move slightly toward nearby energy changes or onsets. Silent inputs keep even divisions. Clips with fewer frames than templates show the first templates in catalog order.
 
 ## Effects
 
@@ -172,18 +216,42 @@ sonica audio.wav --effects bloom,vignette,chromatic_aberration
 sonica audio.wav --effects crt
 ```
 
-Available effects: `bloom`, `chromatic_aberration`, `vignette`, `film_grain`, `crt_scanlines`, `color_grading`
+| Effect | What it does |
+| --- | --- |
+| `palette_map` | Maps luminance to the palette, with the accent in the midtones |
+| `soft_refraction` | Bends the image in response to bass and spectral changes |
+| `surface_relief` | Lights edges using local brightness differences |
+| `temporal_trails` | Blends current and previous frames with a time-based decay |
+| `soft_diffusion` | Spreads bright details with a quarter-resolution separable blur |
+| `print_texture` | Adds seeded, stationary paper grain and ordered dithering |
 
-Presets: `crt` (scanlines + chromatic aberration + vignette + film grain + color grading), `all`.
+The classic effects are `bloom`, `chromatic_aberration`, `vignette`, `film_grain`,
+`crt_scanlines` and `color_grading`. Use `--list-effects` to see the full order.
 
-Any effect or preset accepts a strength multiplier as `name:0.0`–`name:10.0`:
+| Preset | Effects in order |
+| --- | --- |
+| `paper` | `palette_map`, `surface_relief:0.35`, `print_texture:0.35` |
+| `glass` | `soft_refraction:0.7`, `soft_diffusion:0.4` |
+| `echo` | `temporal_trails`, `soft_diffusion:0.25` |
+| `crt` | Scanlines, chromatic aberration, vignette, film grain and color grading |
+| `all` | Every effect in registry order |
+| `none` | Disable all effects including template defaults |
+
+Each occurrence of `temporal_trails` has independent floating-point history.
+History resets at template cuts. The poster title participates in post-processing.
+Corner titles, time and subtitles appear afterward and stay out of the trails.
+
+Use `name:strength` to scale an effect or preset from 0.0 to 10.0.
 
 ```sh
 # Softer film grain, normal bloom
 sonica audio.wav --effects "film_grain:0.4,bloom"
 
 # Scale a whole preset
-sonica audio.wav --effects "crt:0.6"
+sonica audio.wav -t ink_flow --effects "echo:0.6"
+
+# Use a material palette on a classic visualizer
+sonica audio.wav -t waveform_scope --palette lagoon --effects paper
 ```
 
 When `--effects` is not specified, each template uses its own default effects, including while cycling with `-t all`. An explicit effect list applies to every template. A strength of zero preserves the input pixels.
@@ -234,13 +302,15 @@ Options:
   -o, --output <PATH>        Output video file [default: output.mp4]
   -t, --template <NAME>      Template name, or "all" to cycle [default: frequency_bars]
   -b, --bitrate <RATE>       Video bitrate (e.g. 2400k, 5M), overrides --crf
+      --palette <PALETTE>    Named palette or three comma-separated hex colors
+      --seed <N>             Reproducible visual seed [default: 7]
       --width <PX>           Video width [default: 1920]
       --height <PX>          Video height [default: 1080]
       --fps <N>              Frames per second [default: 30]
       --crf <N>              FFmpeg quality, 0-51, lower=better [default: 18]
       --effects <LIST>       Post-processing effects, comma-separated (use "none" to disable)
       --smoothing <F>        Audio smoothing factor, 0.0-1.0 [default: 0.85]
-      --title <TEXT>         Title text overlay (top right)
+      --title <TEXT>         Corner title or main text for kinetic_poster
       --font <PATH>          Font file for title/time overlay (TTF/OTF)
       --font-url <URL>       Font URL for title/time overlay (TTF/OTF or Google Fonts URL)
       --font-family <NAME>   Installed font family for title/time overlay
@@ -250,6 +320,7 @@ Options:
       --codec <NAME>         FFmpeg or macOS AVFoundation codec [default: libx264]
       --pix-fmt <FMT>        FFmpeg pixel format [default: yuv420p]
       --list-templates       List available templates and exit
+      --list-effects         List effects and presets and exit
       --subtitles            Enable speech-to-text subtitles (requires --features subtitles)
       --subtitle-file <PATH> Render subtitles from an existing SRT file
       --write-subtitles <PATH>  Save generated subtitles as an editable SRT file
@@ -309,7 +380,11 @@ Sonica loads config from the first file found in this order:
 CLI flags always take priority over config values. Selecting any one of `--font`, `--font-url`, or `--font-family` replaces the configured title font source as a group; the subtitle font options behave the same way. See `sonica.toml.example` for a full annotated example.
 
 ```toml
-effects = ["bloom", "vignette"]
+effects = []  # Use template defaults. Set ["none"] to disable them.
+
+[visuals]
+palette = "lagoon"
+seed = 23
 
 [output]
 width = 1280
@@ -345,8 +420,8 @@ WAV, MP3, FLAC, OGG/Vorbis, and AAC are decoded directly via [symphonia](https:/
    - Global stats (peak levels, beat detection, tempo)
    - Per-frame FFT with frequency band extraction (parallelized)
    - Bidirectional smoothing and normalization
-4. **Render** each frame on GPU via wgpu (Metal/Vulkan) with WGSL shaders
-5. **Post-process** through a chain of effect shaders
+4. **Render** each frame with WGSL shaders using the visual timeline, optional FFT history, title mask and pigment simulation
+5. **Post-process** with the active effect chain and its optional history
 6. **Overlay** title, time and subtitles in one GPU pass using cached glyph masks.
 7. **Encode** through pipelined FFmpeg readback or direct Metal surfaces.
    Both paths preserve the final frame when the audio ends between frame boundaries.

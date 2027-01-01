@@ -13,6 +13,13 @@ EXAMPLES:
   # Pick a look, add effects (see --list-templates / --list-effects)
   sonica track.wav -t circular_spectrum --effects crt
 
+  # Draw contours from sound history or animate the title itself
+  sonica track.wav -t spectral_relief --palette ivory --param contours=24
+  sonica track.wav -t kinetic_poster --title \"FORM IN MOTION\" --palette ember
+
+  # Simulate ink from a repeatable starting pattern
+  sonica track.wav -t ink_flow --seed 23 --effects echo:0.4
+
   # Dial an effect's intensity per effect (or for a whole preset)
   sonica track.wav --effects \"crt:0.6,bloom\"
 
@@ -81,7 +88,9 @@ pub struct Cli {
     )]
     pub params: Vec<String>,
 
-    /// Art palette: ivory, dusk, ember, lagoon, mono, or background,foreground,accent hex colors
+    /// Choose ivory, dusk, ember, lagoon, mono or three comma-separated
+    /// #RRGGBB colors (background, foreground, accent). Use --effects
+    /// palette_map to recolor a classic template.
     #[arg(long, value_name = "PALETTE", help_heading = "Visuals")]
     pub palette: Option<String>,
 
@@ -132,7 +141,8 @@ pub struct Cli {
     pub pix_fmt: String,
 
     // ----------------------------------------------------------- Text overlay
-    /// Title text drawn in the corner
+    /// Main text in kinetic_poster (defaults to the input file stem),
+    /// or a corner overlay on other templates
     #[arg(long, help_heading = "Text Overlay")]
     pub title: Option<String>,
 

@@ -3,10 +3,20 @@
 # CLI flags always take priority over config values.
 
 # Post-processing effects (default: template-specific)
-# Available: "bloom", "chromatic_aberration", "vignette", "film_grain", "crt_scanlines", "color_grading"
-# Presets: "crt" = scanlines + chromatic_aberration + vignette + film_grain + color_grading
-# Set to ["none"] to disable all effects.
-effects = ["bloom", "vignette"]
+# Classic effects include bloom, chromatic_aberration, vignette, film_grain,
+# crt_scanlines and color_grading. Material effects include palette_map,
+# soft_refraction, surface_relief, temporal_trails, soft_diffusion and print_texture.
+# Use paper, glass, echo, crt or all as presets. Run sonica --list-effects for details.
+# An empty list preserves template defaults. Use ["none"] to disable effects.
+effects = []
+# Try ["glass:0.4"], ["paper"], or ["echo:0.5"] for a material finish.
+
+[visuals]
+# The selected template supplies the default. Use palette_map on classic templates.
+# Names: ivory, dusk, ember, lagoon, mono
+# Or use three sRGB colors in background, foreground, accent order.
+# palette = "#F3EFE6,#192A3A,#365BD8"
+seed = 7
 
 [output]
 # Video resolution (default: 1920x1080)
@@ -83,7 +93,7 @@ smoothing = 0.85
 # ---------------------------------------------------------------------------
 # The following options are CLI-only and cannot be set in this config file:
 #   --template (-t)    Template name or "all"
-#   --title            Title text overlay (top right)
+#   --title            Title text (main composition in kinetic_poster)
 #   --show-time        Elapsed time overlay (bottom right)
 #   --subtitles        Enable subtitle generation
 #   --subtitle-file    Render an existing SRT subtitle file
