@@ -1,7 +1,7 @@
 {
   "name": "granular_sculpture",
   "display_name": "Granular Sculpture",
-  "description": "A coherent sand-like relief with moving ridges, lit grains and local audio dispersal",
+  "description": "Two dunes split and rejoin as grains arc between them",
   "shaders": { "fragment": "main.wgsl" },
   "scene": true,
   "palette": "ember",
