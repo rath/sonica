@@ -165,22 +165,13 @@ struct Output {
 
 impl Output {
     fn new(output: &Path, audio: &Path) -> Result<Self> {
-        if let Ok(meta) = output.symlink_metadata() {
-            ensure!(
-                meta.is_file(),
-                "Expected a regular output file: {}",
-                output.display()
-            );
-            ensure!(
-                output.canonicalize()? != audio.canonicalize()?,
-                "Output must differ from input audio: {}",
-                output.display()
-            );
-        }
-        let dir = output
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
+        let destination = crate::files::destination_path(output)?;
+        ensure!(
+            destination != audio.canonicalize()?,
+            "Output must differ from input audio: {}",
+            output.display()
+        );
+        let dir = destination.parent().context("Missing output directory")?;
         let mut suffix = OsString::from(".");
         suffix.push(
             output
@@ -195,7 +186,7 @@ impl Output {
             .into_temp_path();
         Ok(Self {
             temp,
-            destination: output.to_owned(),
+            destination,
         })
     }
 
@@ -231,9 +222,12 @@ impl FfmpegEncoder {
         bitrate: Option<&str>,
     ) -> Result<Self> {
         let output = Output::new(output_path, input_audio)?;
+        // FFmpeg interprets colons in bare relative paths as URL schemes.
+        let input_audio = input_audio.canonicalize()
+            .with_context(|| format!("Cannot resolve audio {}", input_audio.display()))?;
         let args = build_args(
             &output.temp,
-            input_audio,
+            &input_audio,
             width,
             height,
             fps,
@@ -299,7 +293,9 @@ pub(super) struct AudioMux {
 impl AudioMux {
     pub(super) fn start(dir: &Path, input: &Path, destination: &Path) -> Result<Self> {
         let output = Output::new(destination, input)?;
-        let audio = dir.join("audio.m4a");
+        let input = input.canonicalize()
+            .with_context(|| format!("Cannot resolve audio {}", input.display()))?;
+        let audio = dir.canonicalize()?.join("audio.m4a");
         let mut args = common_args();
         args.extend([
             "-i".into(),

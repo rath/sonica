@@ -173,6 +173,35 @@ fn ffmpeg_pipeline() -> Result<()> {
     check_pipeline::<384>("libx264", "h264", "vignette")
 }
 
+#[cfg(unix)]
+#[test]
+#[ignore = "requires a GPU, FFmpeg and ffprobe"]
+fn relative_paths_with_colons_are_local_files() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let audio = dir.path().join("take:01.wav");
+    run(Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:d=0.1"])
+        .arg(&audio))?;
+    fs::create_dir(dir.path().join("videos:out"))?;
+    let mut codecs = vec!["libx264"];
+    if cfg!(target_os = "macos") {
+        codecs.push("h264_avfoundation");
+    }
+    for codec in codecs {
+        run(Command::new(env!("CARGO_BIN_EXE_sonica"))
+            .current_dir(dir.path())
+            .args(["take:01.wav", "-o", "videos:out/clip.mp4", "--codec", codec])
+            .args(["--width", "64", "--height", "64", "--effects", "none"]))?;
+        let output = run(Command::new("ffprobe")
+            .args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "json"])
+            .arg(dir.path().join("videos:out/clip.mp4")))?;
+        let probe: Value = serde_json::from_slice(&output)?;
+        assert_eq!(probe["streams"][0]["codec_type"], "video");
+        assert_eq!(probe["streams"][1]["codec_type"], "audio");
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires Metal, AVFoundation H.264/HEVC, FFmpeg and ffprobe"]
