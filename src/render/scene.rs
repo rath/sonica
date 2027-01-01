@@ -153,8 +153,8 @@ impl VisualTimeline {
         let boundaries = timeline.boundaries(section_count.max(1), fps);
         for pair in boundaries.windows(2) {
             let length = (pair[1] - pair[0]).max(1) as f32;
-            for i in pair[0]..pair[1] {
-                timeline.motion[i][2] = (i - pair[0]) as f32 / length;
+            for (offset, motion) in timeline.motion[pair[0]..pair[1]].iter_mut().enumerate() {
+                motion[2] = offset as f32 / length;
             }
         }
         timeline
@@ -180,9 +180,10 @@ impl VisualTimeline {
             let hi = (target + radius).min(n - (count - slot));
             let mut best = target.clamp(lo, hi);
             let mut score = self.novelty[best];
-            for i in lo..=hi {
+            for (offset, novelty) in self.novelty[lo..=hi].iter().enumerate() {
+                let i = lo + offset;
                 let penalty = i.abs_diff(target) as f32 / radius.max(1) as f32 * 0.04;
-                let candidate = self.novelty[i] - penalty;
+                let candidate = novelty - penalty;
                 if candidate > score + 0.005 {
                     best = i;
                     score = candidate;

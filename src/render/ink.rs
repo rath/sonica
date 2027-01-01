@@ -546,9 +546,11 @@ mod tests {
     /// a runtime dependency solely for GPU assertions.
     fn state_values(bytes: &[u8]) -> Vec<f32> {
         bytes
-            .chunks_exact(2)
-            .map(|pair| {
-                let bits = u16::from_le_bytes([pair[0], pair[1]]);
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| {
+                let bits = u16::from_le_bytes(pair);
                 assert_eq!(bits & 0x8000, 0, "negative pigment");
                 let exponent = (bits >> 10) & 31;
                 let fraction = f32::from(bits & 1023);
