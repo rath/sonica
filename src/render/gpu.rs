@@ -9,8 +9,9 @@ pub struct GpuContext {
 impl GpuContext {
     /// Default backend priority: platform-native rasterizers that render
     /// headless reliably (Metal on macOS, Vulkan/DX12 elsewhere).
-    const DEFAULT_BACKENDS: wgpu::Backends =
-        wgpu::Backends::METAL.union(wgpu::Backends::VULKAN).union(wgpu::Backends::DX12);
+    const DEFAULT_BACKENDS: wgpu::Backends = wgpu::Backends::METAL
+        .union(wgpu::Backends::VULKAN)
+        .union(wgpu::Backends::DX12);
 
     pub fn new(backend: Option<&str>) -> Result<Self> {
         pollster::block_on(Self::init_async(backend))
@@ -87,9 +88,18 @@ mod tests {
             GpuContext::parse_backends("auto").unwrap(),
             GpuContext::DEFAULT_BACKENDS
         );
-        assert_eq!(GpuContext::parse_backends("Metal").unwrap(), wgpu::Backends::METAL);
-        assert_eq!(GpuContext::parse_backends("").unwrap(), GpuContext::DEFAULT_BACKENDS);
-        assert_eq!(GpuContext::parse_backends("gl").unwrap(), wgpu::Backends::GL);
+        assert_eq!(
+            GpuContext::parse_backends("Metal").unwrap(),
+            wgpu::Backends::METAL
+        );
+        assert_eq!(
+            GpuContext::parse_backends("").unwrap(),
+            GpuContext::DEFAULT_BACKENDS
+        );
+        assert_eq!(
+            GpuContext::parse_backends("gl").unwrap(),
+            wgpu::Backends::GL
+        );
         assert!(GpuContext::parse_backends("cuda").is_err());
     }
 }

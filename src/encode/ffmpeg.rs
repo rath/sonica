@@ -184,10 +184,7 @@ impl Output {
             .tempfile_in(dir)
             .with_context(|| format!("Cannot stage output for {}", output.display()))?
             .into_temp_path();
-        Ok(Self {
-            temp,
-            destination,
-        })
+        Ok(Self { temp, destination })
     }
 
     fn publish(self) -> Result<()> {
@@ -223,7 +220,8 @@ impl FfmpegEncoder {
     ) -> Result<Self> {
         let output = Output::new(output_path, input_audio)?;
         // FFmpeg interprets colons in bare relative paths as URL schemes.
-        let input_audio = input_audio.canonicalize()
+        let input_audio = input_audio
+            .canonicalize()
             .with_context(|| format!("Cannot resolve audio {}", input_audio.display()))?;
         let args = build_args(
             &output.temp,
@@ -293,7 +291,8 @@ pub(super) struct AudioMux {
 impl AudioMux {
     pub(super) fn start(dir: &Path, input: &Path, destination: &Path) -> Result<Self> {
         let output = Output::new(destination, input)?;
-        let input = input.canonicalize()
+        let input = input
+            .canonicalize()
             .with_context(|| format!("Cannot resolve audio {}", input.display()))?;
         let audio = dir.canonicalize()?.join("audio.m4a");
         let mut args = common_args();

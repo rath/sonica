@@ -3,7 +3,7 @@ pub struct FrameFeatures {
     /// FFT magnitude bins (N/2 elements, linear scale)
     pub fft_bins: Vec<f32>,
     /// Band energies
-    pub sub_bass: f32,   // 20-60 Hz
+    pub sub_bass: f32, // 20-60 Hz
     pub bass: f32,       // 60-250 Hz
     pub low_mid: f32,    // 250-500 Hz
     pub mid: f32,        // 500-2000 Hz

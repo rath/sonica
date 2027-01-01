@@ -59,7 +59,12 @@ pub struct Cli {
 
     // ---------------------------------------------------------------- Visuals
     /// Visual template; see --list-templates
-    #[arg(short, long, default_value = "frequency_bars", help_heading = "Visuals")]
+    #[arg(
+        short,
+        long,
+        default_value = "frequency_bars",
+        help_heading = "Visuals"
+    )]
     pub template: String,
 
     /// Post-processing effects, comma-separated; see --list-effects
@@ -111,11 +116,7 @@ pub struct Cli {
     pub bitrate: Option<String>,
 
     /// FFmpeg video codec, or h264_avfoundation / hevc_avfoundation on macOS
-    #[arg(
-        long,
-        default_value = "libx264",
-        help_heading = "Output & Encoding"
-    )]
+    #[arg(long, default_value = "libx264", help_heading = "Output & Encoding")]
     pub codec: String,
 
     /// FFmpeg pixel format
@@ -249,21 +250,32 @@ pub struct Cli {
 
 impl Cli {
     pub fn parameter_overrides(&self) -> Result<HashMap<String, String>> {
-        self.params.iter().map(|spec| {
-            let (key, value) = spec.split_once('=')
-                .filter(|(key, value)| !key.trim().is_empty() && !value.trim().is_empty())
-                .ok_or_else(|| anyhow::anyhow!("Invalid --param '{spec}': expected KEY=VALUE"))?;
-            Ok((key.trim().to_owned(), value.trim().to_owned()))
-        }).collect()
+        self.params
+            .iter()
+            .map(|spec| {
+                let (key, value) = spec
+                    .split_once('=')
+                    .filter(|(key, value)| !key.trim().is_empty() && !value.trim().is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("Invalid --param '{spec}': expected KEY=VALUE")
+                    })?;
+                Ok((key.trim().to_owned(), value.trim().to_owned()))
+            })
+            .collect()
     }
 
     pub fn native_codec(&self) -> bool {
-        matches!(self.codec.as_str(), "h264_avfoundation" | "hevc_avfoundation")
+        matches!(
+            self.codec.as_str(),
+            "h264_avfoundation" | "hevc_avfoundation"
+        )
     }
 
     /// Only an omitted bitrate selects the system default.
     pub fn native_bitrate(&self) -> Result<u64> {
-        let Some(rate) = self.bitrate.as_deref() else { return Ok(0) };
+        let Some(rate) = self.bitrate.as_deref() else {
+            return Ok(0);
+        };
         let (number, scale) = match rate.as_bytes().last() {
             Some(b'k' | b'K') => (&rate[..rate.len() - 1], 1_000.0),
             Some(b'm' | b'M') => (&rate[..rate.len() - 1], 1_000_000.0),
@@ -287,7 +299,11 @@ impl Cli {
 /// values go through the same checks.
 pub fn validate(cli: &Cli) -> Result<()> {
     if cli.width == 0 || cli.height == 0 {
-        anyhow::bail!("--width/--height must be at least 1 pixel, got {}x{}", cli.width, cli.height);
+        anyhow::bail!(
+            "--width/--height must be at least 1 pixel, got {}x{}",
+            cli.width,
+            cli.height
+        );
     }
     if cli.width > 8192 || cli.height > 8192 {
         anyhow::bail!(
@@ -312,7 +328,10 @@ pub fn validate(cli: &Cli) -> Result<()> {
         );
     }
     if cli.native_codec() && !cli.transcribe_only {
-        anyhow::ensure!(cfg!(target_os = "macos"), "AVFoundation requires macOS and Metal");
+        anyhow::ensure!(
+            cfg!(target_os = "macos"),
+            "AVFoundation requires macOS and Metal"
+        );
         let backend = cli.backend.as_deref().unwrap_or("auto");
         anyhow::ensure!(
             backend.eq_ignore_ascii_case("metal") || backend.eq_ignore_ascii_case("auto"),
@@ -323,7 +342,9 @@ pub fn validate(cli: &Cli) -> Result<()> {
             "AVFoundation requires even dimensions and --pix-fmt yuv420p"
         );
         anyhow::ensure!(
-            cli.output.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")),
+            cli.output
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")),
             "AVFoundation requires an MP4 output file"
         );
         cli.native_bitrate()?;
@@ -338,7 +359,10 @@ pub fn validate(cli: &Cli) -> Result<()> {
         || cli.subtitle_font_size <= 0.0
         || cli.subtitle_font_size > 1024.0
     {
-        anyhow::bail!("--subtitle-font-size must be finite and within 0 < size <= 1024 pixels, got {}", cli.subtitle_font_size);
+        anyhow::bail!(
+            "--subtitle-font-size must be finite and within 0 < size <= 1024 pixels, got {}",
+            cli.subtitle_font_size
+        );
     }
     if cli.subtitle_max_chars == 0 {
         anyhow::bail!("--subtitle-max-chars must be at least 1 character per line");
@@ -371,7 +395,11 @@ mod tests {
         let mut cli = cli_from(&["sonica", "track.wav", "--codec", "hevc_avfoundation"]);
         assert!(cli.native_codec());
         assert_eq!(cli.native_bitrate().unwrap(), 0);
-        for (value, bps) in [("500000", 500_000), ("2400k", 2_400_000), ("4.5M", 4_500_000)] {
+        for (value, bps) in [
+            ("500000", 500_000),
+            ("2400k", 2_400_000),
+            ("4.5M", 4_500_000),
+        ] {
             cli.bitrate = Some(value.into());
             assert_eq!(cli.native_bitrate().unwrap(), bps);
         }
@@ -412,7 +440,10 @@ mod tests {
             vec!["sonica", "track.wav", "--height", "0"],
             vec!["sonica", "track.wav", "--fps", "0"],
         ] {
-            assert!(validate(&cli_from(&bad_args)).is_err(), "should reject {bad_args:?}");
+            assert!(
+                validate(&cli_from(&bad_args)).is_err(),
+                "should reject {bad_args:?}"
+            );
         }
     }
 
@@ -422,7 +453,15 @@ mod tests {
         assert!(validate(&cli_from(&["sonica", "t", "--smoothing=-0.1"])).is_err());
         assert!(validate(&cli_from(&["sonica", "t", "--crf", "60"])).is_err());
         // With --bitrate, crf is ignored and out-of-range values are fine.
-        validate(&cli_from(&["sonica", "t", "--crf", "60", "--bitrate", "5M"])).unwrap();
+        validate(&cli_from(&[
+            "sonica",
+            "t",
+            "--crf",
+            "60",
+            "--bitrate",
+            "5M",
+        ]))
+        .unwrap();
     }
 
     #[test]
@@ -435,7 +474,10 @@ mod tests {
     fn rejects_nonfinite_and_excessive_font_sizes() {
         for value in ["NaN", "inf", "-inf", "1025", "1e20"] {
             let arg = format!("--subtitle-font-size={value}");
-            assert!(validate(&cli_from(&["sonica", "t", &arg])).is_err(), "{value}");
+            assert!(
+                validate(&cli_from(&["sonica", "t", &arg])).is_err(),
+                "{value}"
+            );
         }
         validate(&cli_from(&["sonica", "t", "--subtitle-font-size", "1024"])).unwrap();
     }

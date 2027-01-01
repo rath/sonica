@@ -11,18 +11,29 @@ use std::path::{Path, PathBuf};
 pub fn destination_path(path: &Path) -> Result<PathBuf> {
     match path.symlink_metadata() {
         Ok(metadata) => {
-            ensure!(metadata.is_file(), "Expected a regular output file: {}", path.display());
+            ensure!(
+                metadata.is_file(),
+                "Expected a regular output file: {}",
+                path.display()
+            );
             // Resolving the existing entry also normalizes case and Unicode
             // aliases on filesystems that treat those spellings as identical.
-            return path.canonicalize()
+            return path
+                .canonicalize()
                 .with_context(|| format!("Cannot resolve output {}", path.display()));
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).with_context(|| format!("Cannot inspect {}", path.display())),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Cannot inspect {}", path.display()))
+        }
     }
     let name = path.file_name().context("Output path must name a file")?;
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    Ok(parent.canonicalize()
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(parent
+        .canonicalize()
         .with_context(|| format!("Cannot resolve output directory {}", parent.display()))?
         .join(name))
 }
@@ -37,18 +48,29 @@ pub fn validate_outputs(
 ) -> Result<()> {
     let mut sources = vec![("input audio", audio.canonicalize()?)];
     if let Some(path) = subtitle_input {
-        sources.push(("input subtitles", path.canonicalize()
-            .with_context(|| format!("Cannot resolve subtitles {}", path.display()))?));
+        sources.push((
+            "input subtitles",
+            path.canonicalize()
+                .with_context(|| format!("Cannot resolve subtitles {}", path.display()))?,
+        ));
     }
     let mut destinations = Vec::new();
     for (label, path) in [("video output", video), ("subtitle output", subtitles)] {
         let Some(path) = path else { continue };
         let resolved = destination_path(path)?;
         for (source_label, source) in &sources {
-            ensure!(resolved != *source, "{label} must differ from {source_label}: {}", path.display());
+            ensure!(
+                resolved != *source,
+                "{label} must differ from {source_label}: {}",
+                path.display()
+            );
         }
         for (other_label, other) in &destinations {
-            ensure!(resolved != *other, "{label} must differ from {other_label}: {}", path.display());
+            ensure!(
+                resolved != *other,
+                "{label} must differ from {other_label}: {}",
+                path.display()
+            );
         }
         destinations.push((label, resolved));
     }
@@ -66,7 +88,8 @@ pub fn atomic_write(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) ->
     write(temporary.as_file_mut())?;
     temporary.flush()?;
     temporary.as_file().sync_all()?;
-    temporary.persist(&destination)
+    temporary
+        .persist(&destination)
         .with_context(|| format!("Cannot publish {}", destination.display()))?;
     Ok(())
 }
@@ -88,7 +111,12 @@ mod tests {
         let output = dir.path().join("new.mp4");
         let alias = dir.path().join(".").join("new.mp4");
         assert!(validate_outputs(&audio, Some(&output), Some(&alias), None).is_err());
-        validate_outputs(&audio, Some(&output), Some(&dir.path().join("new.srt")), Some(&captions))?;
+        validate_outputs(
+            &audio,
+            Some(&output),
+            Some(&dir.path().join("new.srt")),
+            Some(&captions),
+        )?;
         assert_eq!(std::fs::read(&audio)?, b"original audio");
         assert_eq!(std::fs::read(&captions)?, b"original captions");
         Ok(())
@@ -125,7 +153,9 @@ mod tests {
         assert!(destination_path(&link).is_err());
         let parent_alias = dir.path().join("alias");
         std::os::unix::fs::symlink(dir.path(), &parent_alias)?;
-        assert!(validate_outputs(&audio, None, Some(&parent_alias.join("audio.wav")), None).is_err());
+        assert!(
+            validate_outputs(&audio, None, Some(&parent_alias.join("audio.wav")), None).is_err()
+        );
         Ok(())
     }
 

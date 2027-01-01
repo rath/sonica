@@ -39,11 +39,7 @@ impl WhisperTranscriber {
     ///
     /// Tokens from Whisper's BPE are reassembled into whole words, preserving
     /// individual token timestamps for karaoke-style rendering.
-    pub fn transcribe(
-        &self,
-        samples: &[f32],
-        sample_rate: u32,
-    ) -> Result<Vec<TimedWord>> {
+    pub fn transcribe(&self, samples: &[f32], sample_rate: u32) -> Result<Vec<TimedWord>> {
         // Reuse the caller's samples when already 16 kHz instead of copying an
         // unnecessary second buffer (typically hundreds of MB for long files).
         let owned_16k;

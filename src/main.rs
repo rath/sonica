@@ -1,28 +1,28 @@
+mod audio;
 mod cli;
 mod config;
-mod audio;
-mod render;
-mod templates;
 mod encode;
 mod files;
+mod render;
 #[cfg(feature = "subtitles")]
 mod subtitle;
+mod templates;
 
 use anyhow::{Context, Result};
 use clap::parser::ValueSource;
-use clap::{ ArgMatches, CommandFactory, FromArgMatches };
+use clap::{ArgMatches, CommandFactory, FromArgMatches};
 use indicatif::{ProgressBar, ProgressStyle};
 
+use audio::features::SmoothedFrame;
 use cli::Cli;
-use render::gpu::GpuContext;
-use render::pipeline::{FrameUniforms, RenderPipeline};
+use encode::Encoder;
 use render::fft_history::FftHistory;
 use render::frame::{self, TEXTURE_FORMAT};
+use render::gpu::GpuContext;
 use render::overlay::{OverlayBatch, OverlayRenderer};
+use render::pipeline::{FrameUniforms, RenderPipeline};
 use render::postprocess::PostProcessChain;
 use render::text::{load_font_from_url, TextOverlay};
-use encode::Encoder;
-use audio::features::SmoothedFrame;
 use templates::loader;
 
 /// True when the user passed the flag on the command line, so a config file
@@ -104,7 +104,10 @@ fn apply_config(cli: &mut Cli, matches: &ArgMatches, cfg: config::Config) {
     if !from_command_line(matches, "effects") && !cfg.effects.is_empty() {
         cli.effects = cfg.effects;
     }
-    if !["font", "font_url", "font_family"].iter().any(|key| from_command_line(matches, key)) {
+    if !["font", "font_url", "font_family"]
+        .iter()
+        .any(|key| from_command_line(matches, key))
+    {
         cli.font = cfg.output.font;
         cli.font_url = cfg.output.font_url;
         cli.font_family = cfg.output.font_family;
@@ -127,7 +130,10 @@ fn apply_config(cli: &mut Cli, matches: &ArgMatches, cfg: config::Config) {
     if !from_command_line(matches, "subtitle_min_duration") {
         cli.subtitle_min_duration = cfg.subtitle.min_duration;
     }
-    if !["subtitle_font", "subtitle_font_url", "subtitle_font_family"].iter().any(|key| from_command_line(matches, key)) {
+    if !["subtitle_font", "subtitle_font_url", "subtitle_font_family"]
+        .iter()
+        .any(|key| from_command_line(matches, key))
+    {
         cli.subtitle_font = cfg.subtitle.font;
         cli.subtitle_font_url = cfg.subtitle.font_url;
         cli.subtitle_font_family = cfg.subtitle.font_family;
@@ -161,7 +167,11 @@ fn apply_config(cli: &mut Cli, matches: &ArgMatches, cfg: config::Config) {
 /// An explicit CLI/config effect list applies to every template. Otherwise
 /// each template retains its own defaults, including when cycling through all.
 fn resolved_effects<'a>(requested: &'a [String], defaults: &'a [String]) -> &'a [String] {
-    if requested.is_empty() { defaults } else { requested }
+    if requested.is_empty() {
+        defaults
+    } else {
+        requested
+    }
 }
 
 struct TemplateSlot {
@@ -278,7 +288,12 @@ fn main() -> Result<()> {
         cli.font_url.is_some(),
         cli.font_family.is_some(),
     ];
-    if title_font_sources.into_iter().filter(|selected| *selected).count() > 1 {
+    if title_font_sources
+        .into_iter()
+        .filter(|selected| *selected)
+        .count()
+        > 1
+    {
         anyhow::bail!("Use only one of --font, --font-url, or --font-family");
     }
 
@@ -328,19 +343,33 @@ fn main() -> Result<()> {
         let words = transcriber.transcribe(&audio_data.samples, audio_data.sample_rate)?;
         log::info!("Whisper returned {} word segments:", words.len());
         for (i, w) in words.iter().enumerate() {
-            log::info!("  [{:3}] {:.2}s - {:.2}s  {:?}", i, w.start_time, w.end_time, w.text);
+            log::info!(
+                "  [{:3}] {:.2}s - {:.2}s  {:?}",
+                i,
+                w.start_time,
+                w.end_time,
+                w.text
+            );
         }
         let cue_timing = subtitle::cue::CueTiming {
             break_gap: cli.subtitle_gap,
             min_duration: cli.subtitle_min_duration,
         };
         let cues = subtitle::cue::group_words(
-            words, cli.subtitle_max_chars, cue_timing,
+            words,
+            cli.subtitle_max_chars,
+            cue_timing,
             audio_data.samples.len() as f32 / audio_data.sample_rate as f32,
         );
         log::info!("Grouped into {} subtitle cues:", cues.len());
         for (i, c) in cues.iter().enumerate() {
-            log::info!("  [{:3}] {:.2}s - {:.2}s  {:?}", i, c.start_time, c.end_time, c.text);
+            log::info!(
+                "  [{:3}] {:.2}s - {:.2}s  {:?}",
+                i,
+                c.start_time,
+                c.end_time,
+                c.text
+            );
         }
         if let Some(ref subtitle_path) = cli.write_subtitles {
             subtitle::srt::write_srt(subtitle_path, &cues)?;
@@ -384,7 +413,11 @@ fn main() -> Result<()> {
     drop(audio_data);
     let total_frames = frames.len();
     anyhow::ensure!(total_frames > 0, "Audio produced no video frames");
-    log::info!("Total frames: {}, Duration: {:.1}s", total_frames, global.duration);
+    log::info!(
+        "Total frames: {}, Duration: {:.1}s",
+        total_frames,
+        global.duration
+    );
 
     // 3. Resolve template names
     let template_names: Vec<String> = if cli.template == "all" {
@@ -398,11 +431,16 @@ fn main() -> Result<()> {
     }
 
     let num_templates = template_names.len().min(total_frames);
-    let templates = template_names.iter().take(num_templates)
+    let templates = template_names
+        .iter()
+        .take(num_templates)
         .map(|name| loader::load_template(name))
         .collect::<Result<Vec<_>>>()?;
     for template in &templates {
-        render::postprocess::validate_effects(resolved_effects(&cli.effects, &template.manifest.default_effects))?;
+        render::postprocess::validate_effects(resolved_effects(
+            &cli.effects,
+            &template.manifest.default_effects,
+        ))?;
     }
 
     // 4. Initialize GPU
@@ -416,13 +454,23 @@ fn main() -> Result<()> {
     // Template pipelines share scratch textures because only one template is
     // active per frame. Multi-template rendering uses a separate final target
     // so chains with different pass counts cannot sample their own output.
-    let uses_effects = templates.iter().map(|template| {
-        render::postprocess::has_effects(resolved_effects(&cli.effects, &template.manifest.default_effects))
-    }).collect::<Result<Vec<_>>>()?.into_iter().any(|enabled| enabled);
-    let shared_targets = (num_templates > 1 && uses_effects).then(|| [
-        frame::target(&gpu.device, cli.width, cli.height),
-        frame::target(&gpu.device, cli.width, cli.height),
-    ]);
+    let uses_effects = templates
+        .iter()
+        .map(|template| {
+            render::postprocess::has_effects(resolved_effects(
+                &cli.effects,
+                &template.manifest.default_effects,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .any(|enabled| enabled);
+    let shared_targets = (num_templates > 1 && uses_effects).then(|| {
+        [
+            frame::target(&gpu.device, cli.width, cli.height),
+            frame::target(&gpu.device, cli.width, cli.height),
+        ]
+    });
 
     // 5. Create shared GPU buffers
     let uniform_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -448,7 +496,9 @@ fn main() -> Result<()> {
         mapped_at_creation: false,
     });
 
-    let fft_history = templates.iter().any(|template| template.manifest.fft_history)
+    let fft_history = templates
+        .iter()
+        .any(|template| template.manifest.fft_history)
         .then(|| FftHistory::new(&gpu.device, num_fft_bins as u32, cli.fps))
         .transpose()?;
 
@@ -466,19 +516,35 @@ fn main() -> Result<()> {
         let shader_src =
             loader::inject_params(&tmpl.fragment_shader, &tmpl.manifest, &param_overrides)?;
         let pipeline = if tmpl.manifest.fft_history {
-            RenderPipeline::new_with_history(&gpu.device, &shader_src, postprocess.template_format(), true)?
+            RenderPipeline::new_with_history(
+                &gpu.device,
+                &shader_src,
+                postprocess.template_format(),
+                true,
+            )?
         } else {
             RenderPipeline::new(&gpu.device, &shader_src, postprocess.template_format())?
         };
         let mut entries = vec![
-            wgpu::BindGroupEntry { binding: 0, resource: uniform_buffer.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: fft_buffer.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: waveform_buffer.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: fft_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: waveform_buffer.as_entire_binding(),
+            },
         ];
         if tmpl.manifest.fft_history {
             entries.push(wgpu::BindGroupEntry {
                 binding: 3,
-                resource: wgpu::BindingResource::TextureView(fft_history.as_ref().context("Missing FFT history")?.view()),
+                resource: wgpu::BindingResource::TextureView(
+                    fft_history.as_ref().context("Missing FFT history")?.view(),
+                ),
             });
         }
         let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -486,7 +552,11 @@ fn main() -> Result<()> {
             layout: &pipeline.bind_group_layout,
             entries: &entries,
         });
-        log::info!("Template {} effects: {:?}", tmpl.manifest.display_name, effects);
+        log::info!(
+            "Template {} effects: {:?}",
+            tmpl.manifest.display_name,
+            effects
+        );
 
         let start_frame = i * frames_per_template;
         let end_frame = if i == num_templates - 1 {
@@ -497,7 +567,10 @@ fn main() -> Result<()> {
 
         log::info!(
             "Template [{}]: {} (frames {}-{})",
-            i, tmpl.manifest.display_name, start_frame, end_frame - 1
+            i,
+            tmpl.manifest.display_name,
+            start_frame,
+            end_frame - 1
         );
 
         slots.push(TemplateSlot {
@@ -550,50 +623,48 @@ fn main() -> Result<()> {
 
     // 8b. Subtitle renderer
     #[cfg(feature = "subtitles")]
-    let subtitle_renderer = subtitle_cues.map(|cues| -> Result<_> {
-        let has_subtitle_font = cli.subtitle_font.is_some()
-            || cli.subtitle_font_url.is_some()
-            || cli.subtitle_font_family.is_some();
-        let font_path = if has_subtitle_font {
-            cli.subtitle_font.as_deref()
-        } else {
-            cli.font.as_deref()
-        };
-        let font_data = if has_subtitle_font {
-            subtitle_font_bytes.as_deref()
-        } else {
-            font_bytes.as_deref()
-        };
-        let font_family = if has_subtitle_font {
-            cli.subtitle_font_family.as_deref()
-        } else {
-            cli.font_family.as_deref()
-        };
-        let sub_overlay = TextOverlay::new(
-            cli.subtitle_font_size,
-            font_path,
-            font_data,
-            font_family,
-        );
-        let style = subtitle::render::SubtitleStyle::from_options(
-            cli.subtitle_background_opacity,
-            cli.subtitle_dim_opacity,
-            &cli.subtitle_text_color,
-            &cli.subtitle_highlight_color,
-            &cli.subtitle_outline_color,
-            cli.subtitle_outline_width,
-            cli.subtitle_margin_bottom,
-            !cli.no_subtitle_karaoke,
-        )?;
-        let renderer = subtitle::render::SubtitleRenderer::new(
-            cues,
-            sub_overlay,
-            cli.subtitle_max_chars,
-            style,
-        );
-        renderer.validate_viewport(cli.width, cli.height, cli.fps, total_frames)?;
-        Ok(renderer)
-    }).transpose()?;
+    let subtitle_renderer = subtitle_cues
+        .map(|cues| -> Result<_> {
+            let has_subtitle_font = cli.subtitle_font.is_some()
+                || cli.subtitle_font_url.is_some()
+                || cli.subtitle_font_family.is_some();
+            let font_path = if has_subtitle_font {
+                cli.subtitle_font.as_deref()
+            } else {
+                cli.font.as_deref()
+            };
+            let font_data = if has_subtitle_font {
+                subtitle_font_bytes.as_deref()
+            } else {
+                font_bytes.as_deref()
+            };
+            let font_family = if has_subtitle_font {
+                cli.subtitle_font_family.as_deref()
+            } else {
+                cli.font_family.as_deref()
+            };
+            let sub_overlay =
+                TextOverlay::new(cli.subtitle_font_size, font_path, font_data, font_family);
+            let style = subtitle::render::SubtitleStyle::from_options(
+                cli.subtitle_background_opacity,
+                cli.subtitle_dim_opacity,
+                &cli.subtitle_text_color,
+                &cli.subtitle_highlight_color,
+                &cli.subtitle_outline_color,
+                cli.subtitle_outline_width,
+                cli.subtitle_margin_bottom,
+                !cli.no_subtitle_karaoke,
+            )?;
+            let renderer = subtitle::render::SubtitleRenderer::new(
+                cues,
+                sub_overlay,
+                cli.subtitle_max_chars,
+                style,
+            );
+            renderer.validate_viewport(cli.width, cli.height, cli.fps, total_frames)?;
+            Ok(renderer)
+        })
+        .transpose()?;
 
     // 9. Render loop
     let pb = ProgressBar::new(total_frames as u64);
@@ -617,7 +688,8 @@ fn main() -> Result<()> {
     };
 
     let mut batch = OverlayBatch::default();
-    let mut overlay_pass = labels.enabled()
+    let mut overlay_pass = labels
+        .enabled()
         .then(|| OverlayRenderer::new(&gpu.device, output_format.remove_srgb_suffix()))
         .transpose()?;
     let reusable_output = if num_templates == 1 {
@@ -629,19 +701,28 @@ fn main() -> Result<()> {
 
     for (frame_idx, frame) in frames.into_iter().enumerate() {
         // Advance to the correct template slot
-        while current_slot_idx + 1 < slots.len()
-            && frame_idx >= slots[current_slot_idx].end_frame
-        {
+        while current_slot_idx + 1 < slots.len() && frame_idx >= slots[current_slot_idx].end_frame {
             current_slot_idx += 1;
             log::info!("Switching to template: {}", slots[current_slot_idx].name);
         }
         let slot = &slots[current_slot_idx];
 
         // Update uniforms
-        let uniforms = build_uniforms(&frame, frame_idx as u32, cli.width, cli.height, cli.fps, global.duration, sample_rate);
-        gpu.queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-        gpu.queue.write_buffer(&fft_buffer, 0, bytemuck::cast_slice(&frame.fft_bins));
-        gpu.queue.write_buffer(&waveform_buffer, 0, bytemuck::cast_slice(&frame.waveform));
+        let uniforms = build_uniforms(
+            &frame,
+            frame_idx as u32,
+            cli.width,
+            cli.height,
+            cli.fps,
+            global.duration,
+            sample_rate,
+        );
+        gpu.queue
+            .write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        gpu.queue
+            .write_buffer(&fft_buffer, 0, bytemuck::cast_slice(&frame.fft_bins));
+        gpu.queue
+            .write_buffer(&waveform_buffer, 0, bytemuck::cast_slice(&frame.waveform));
 
         if let Some(history) = &fft_history {
             history.write(&gpu.queue, frame_idx as u32, &frame.fft_bins)?;
@@ -649,10 +730,14 @@ fn main() -> Result<()> {
 
         encoder.render(&gpu, |commands, output, overlay| {
             frame::draw_fullscreen(
-                commands, "template", slot.postprocess.template_target(output),
-                &slot.pipeline.pipeline, &slot.bind_group,
+                commands,
+                "template",
+                slot.postprocess.template_target(output),
+                &slot.pipeline.pipeline,
+                &slot.bind_group,
             );
-            slot.postprocess.run(commands, &gpu.queue, frame.time, output);
+            slot.postprocess
+                .run(commands, &gpu.queue, frame.time, output);
             if let Some(pass) = &mut overlay_pass {
                 labels.compose(&mut batch, frame.time);
                 pass.draw(&gpu.device, &gpu.queue, commands, overlay, &mut batch)?;
@@ -710,13 +795,27 @@ impl FrameLabels<'_> {
                 let total_secs = time as u64;
                 let centis = ((time - total_secs as f32) * 100.0) as u64;
                 let time_str = if total_secs >= 3600 {
-                    format!("{:02}:{:02}:{:02}.{:02}", total_secs / 3600, (total_secs % 3600) / 60, total_secs % 60, centis)
+                    format!(
+                        "{:02}:{:02}:{:02}.{:02}",
+                        total_secs / 3600,
+                        (total_secs % 3600) / 60,
+                        total_secs % 60,
+                        centis
+                    )
                 } else {
-                    format!("{:02}:{:02}.{:02}", total_secs / 60, total_secs % 60, centis)
+                    format!(
+                        "{:02}:{:02}.{:02}",
+                        total_secs / 60,
+                        total_secs % 60,
+                        centis
+                    )
                 };
                 let tw = overlay.measure_width(&time_str);
                 let tx = self.width.saturating_sub(margin).saturating_sub(tw);
-                let ty = self.height.saturating_sub(margin).saturating_sub(overlay.line_height());
+                let ty = self
+                    .height
+                    .saturating_sub(margin)
+                    .saturating_sub(overlay.line_height());
                 overlay.composite(batch, self.width, self.height, &time_str, tx, ty, color);
             }
         }
@@ -771,8 +870,21 @@ mod tests {
     #[test]
     fn explicit_font_source_replaces_the_configured_source_group() {
         let config = "[output]\nfont_family = 'Configured title'\n[subtitle]\nfont_url = 'https://example.test/font.otf'\n";
-        let cli = configured(&["sonica", "audio.wav", "--font", "chosen.ttf", "--subtitle-font-family", "Chosen caption"], config);
-        assert_eq!(cli.font.as_deref(), Some(std::path::Path::new("chosen.ttf")));
+        let cli = configured(
+            &[
+                "sonica",
+                "audio.wav",
+                "--font",
+                "chosen.ttf",
+                "--subtitle-font-family",
+                "Chosen caption",
+            ],
+            config,
+        );
+        assert_eq!(
+            cli.font.as_deref(),
+            Some(std::path::Path::new("chosen.ttf"))
+        );
         assert!(cli.font_url.is_none());
         assert!(cli.font_family.is_none());
         assert_eq!(cli.subtitle_font_family.as_deref(), Some("Chosen caption"));
@@ -781,12 +893,25 @@ mod tests {
 
         let cli = configured(&["sonica", "audio.wav"], config);
         assert_eq!(cli.font_family.as_deref(), Some("Configured title"));
-        assert_eq!(cli.subtitle_font_url.as_deref(), Some("https://example.test/font.otf"));
+        assert_eq!(
+            cli.subtitle_font_url.as_deref(),
+            Some("https://example.test/font.otf")
+        );
     }
 
     #[test]
     fn explicit_default_values_still_override_configuration() {
-        let cli = configured(&["sonica", "audio.wav", "--width", "1920", "--smoothing", "0.85"], "[output]\nwidth=640\nheight=480\n[audio]\nsmoothing=0.5\n");
+        let cli = configured(
+            &[
+                "sonica",
+                "audio.wav",
+                "--width",
+                "1920",
+                "--smoothing",
+                "0.85",
+            ],
+            "[output]\nwidth=640\nheight=480\n[audio]\nsmoothing=0.5\n",
+        );
         assert_eq!(cli.width, 1920);
         assert_eq!(cli.height, 480);
         assert_eq!(cli.smoothing, 0.85);

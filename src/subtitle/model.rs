@@ -89,7 +89,12 @@ fn download_model(filename: &str, dest: &Path) -> Result<()> {
         .download_file()
         .filename(filename)
         .send()
-        .with_context(|| format!("Failed to download model file '{}' from HuggingFace", filename))?;
+        .with_context(|| {
+            format!(
+                "Failed to download model file '{}' from HuggingFace",
+                filename
+            )
+        })?;
 
     // hf-hub downloads to its own cache. Use an independently owned staging
     // file so concurrent first runs cannot truncate or rename each other's copy.
@@ -105,9 +110,14 @@ fn publish_model(source: &Path, destination: &Path) -> Result<()> {
         .with_context(|| format!("Cannot open downloaded model {}", source.display()))?;
     crate::files::atomic_write(destination, |output| {
         let copied = std::io::copy(&mut input, output)?;
-        anyhow::ensure!(copied > 0, "Downloaded model is empty: {}", source.display());
+        anyhow::ensure!(
+            copied > 0,
+            "Downloaded model is empty: {}",
+            source.display()
+        );
         Ok(())
-    }).with_context(|| format!("Cannot publish model {}", destination.display()))
+    })
+    .with_context(|| format!("Cannot publish model {}", destination.display()))
 }
 
 #[cfg(test)]
@@ -124,15 +134,17 @@ mod tests {
         std::fs::write(&source, &contents)?;
         let start = Arc::new(Barrier::new(8));
         std::thread::scope(|scope| -> Result<()> {
-            let jobs: Vec<_> = (0..8).map(|_| {
-                let start = start.clone();
-                let source = &source;
-                let destination = &destination;
-                scope.spawn(move || {
-                    start.wait();
-                    publish_model(source, destination)
+            let jobs: Vec<_> = (0..8)
+                .map(|_| {
+                    let start = start.clone();
+                    let source = &source;
+                    let destination = &destination;
+                    scope.spawn(move || {
+                        start.wait();
+                        publish_model(source, destination)
+                    })
                 })
-            }).collect();
+                .collect();
             for job in jobs {
                 job.join().expect("model publisher panicked")?;
             }

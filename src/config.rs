@@ -63,12 +63,24 @@ impl Default for AudioConfig {
     }
 }
 
-fn default_width() -> u32 { 1920 }
-fn default_height() -> u32 { 1080 }
-fn default_fps() -> u32 { 30 }
-fn default_crf() -> u32 { 18 }
-fn default_codec() -> String { "libx264".into() }
-fn default_smoothing() -> f32 { 0.85 }
+fn default_width() -> u32 {
+    1920
+}
+fn default_height() -> u32 {
+    1080
+}
+fn default_fps() -> u32 {
+    30
+}
+fn default_crf() -> u32 {
+    18
+}
+fn default_codec() -> String {
+    "libx264".into()
+}
+fn default_smoothing() -> f32 {
+    0.85
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -129,19 +141,45 @@ impl Default for SubtitleConfig {
     }
 }
 
-fn default_whisper_model() -> String { "base".into() }
-fn default_subtitle_font_size() -> f32 { 48.0 }
-fn default_subtitle_max_chars() -> usize { 42 }
-fn default_subtitle_gap() -> f32 { 0.5 }
-fn default_subtitle_min_duration() -> f32 { 0.8 }
-fn default_subtitle_background_opacity() -> f32 { 0.55 }
-fn default_subtitle_dim_opacity() -> f32 { 0.75 }
-fn default_subtitle_text_color() -> String { "#FFFFFF".into() }
-fn default_subtitle_highlight_color() -> String { "#FFFFFF".into() }
-fn default_subtitle_outline_color() -> String { "#000000".into() }
-fn default_subtitle_outline_width() -> u32 { 2 }
-fn default_subtitle_margin_bottom() -> f32 { 0.08 }
-fn default_subtitle_karaoke() -> bool { true }
+fn default_whisper_model() -> String {
+    "base".into()
+}
+fn default_subtitle_font_size() -> f32 {
+    48.0
+}
+fn default_subtitle_max_chars() -> usize {
+    42
+}
+fn default_subtitle_gap() -> f32 {
+    0.5
+}
+fn default_subtitle_min_duration() -> f32 {
+    0.8
+}
+fn default_subtitle_background_opacity() -> f32 {
+    0.55
+}
+fn default_subtitle_dim_opacity() -> f32 {
+    0.75
+}
+fn default_subtitle_text_color() -> String {
+    "#FFFFFF".into()
+}
+fn default_subtitle_highlight_color() -> String {
+    "#FFFFFF".into()
+}
+fn default_subtitle_outline_color() -> String {
+    "#000000".into()
+}
+fn default_subtitle_outline_width() -> u32 {
+    2
+}
+fn default_subtitle_margin_bottom() -> f32 {
+    0.08
+}
+fn default_subtitle_karaoke() -> bool {
+    true
+}
 
 /// Load a TOML config, surfacing read and parse errors with the offending path.
 ///
@@ -150,8 +188,7 @@ fn default_subtitle_karaoke() -> bool { true }
 pub fn load_config(path: &Path) -> anyhow::Result<Config> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read config file {}", path.display()))?;
-    toml::from_str(&content)
-        .with_context(|| format!("Invalid TOML in {}", path.display()))
+    toml::from_str(&content).with_context(|| format!("Invalid TOML in {}", path.display()))
 }
 
 #[cfg(test)]
@@ -187,7 +224,10 @@ mod tests {
 
         let err = load_config(&path).unwrap_err();
         let message = format!("{err:#}"); // full chain: context + serde cause
-        assert!(message.contains("widht"), "error should name the bad key: {message}");
+        assert!(
+            message.contains("widht"),
+            "error should name the bad key: {message}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
