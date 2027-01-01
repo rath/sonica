@@ -53,11 +53,18 @@ fn decode_with_symphonia(path: &Path) -> Result<AudioData> {
     }
 
     let mut format = symphonia::default::get_probe()
-        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
         .context("Failed to probe audio format")?;
 
+    // Match the encoder's explicit 0:a:0 selection. Container defaults can
+    // point at a different language or commentary track.
     let track = format
-        .default_track(TrackType::Audio)
+        .first_track(TrackType::Audio)
         .context("No audio tracks found")?;
 
     let track_id = track.id;
@@ -126,7 +133,10 @@ fn decode_with_symphonia(path: &Path) -> Result<AudioData> {
     drop(decoder);
     drop(format);
 
-    Ok(AudioData { samples: all_samples, sample_rate })
+    Ok(AudioData {
+        samples: all_samples,
+        sample_rate,
+    })
 }
 
 /// Downmix interleaved samples to mono, appending to `out`.
@@ -149,17 +159,18 @@ fn downmix_to_mono(out: &mut Vec<f32>, interleaved: &[f32], channels: usize) {
 const FFMPEG_FALLBACK_SAMPLE_RATE: u32 = 48_000;
 
 fn decode_with_ffmpeg(path: &Path) -> Result<AudioData> {
+    // A colon in a relative filename is otherwise interpreted as a protocol
+    // by FFmpeg. The decoder only accepts existing local files.
+    let path = path
+        .canonicalize()
+        .with_context(|| format!("Failed to resolve audio file: {}", path.display()))?;
     let sample_rate = FFMPEG_FALLBACK_SAMPLE_RATE.to_string();
     let output = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-i",
-        ])
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
         .arg(path)
         .args([
+            "-map",
+            "0:a:0",
             "-vn",
             "-ac",
             "1",
@@ -244,5 +255,75 @@ mod tests {
         let mut out = Vec::new();
         downmix_to_mono(&mut out, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], 6);
         assert_eq!(out, vec![0.5]);
+    }
+
+    fn write_multitrack_fixture(
+        directory: &Path,
+        extension: &str,
+        codec: &str,
+    ) -> std::path::PathBuf {
+        let path = directory.join(format!("take:01.{extension}"));
+        let output = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=mono:d=0.2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=1000:sample_rate=48000:duration=0.8",
+                "-map",
+                "0:a:0",
+                "-map",
+                "1:a:0",
+                "-c:a",
+                codec,
+                "-ac:a:1",
+                "2",
+                "-disposition:a:0",
+                "0",
+                "-disposition:a:1",
+                "default",
+            ])
+            .arg(&path)
+            .output()
+            .expect("start FFmpeg");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        path
+    }
+
+    fn assert_first_track(audio: AudioData) {
+        // Allow encoder priming, but not the longer default track. The first
+        // track is silence; the default track is a clearly audible test tone.
+        let seconds = audio.samples.len() as f32 / audio.sample_rate as f32;
+        assert!(
+            (0.19..0.26).contains(&seconds),
+            "decoded {seconds}s instead of first track"
+        );
+        assert!(audio.samples.iter().all(|sample| sample.abs() < 1e-4));
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg"]
+    fn symphonia_selects_first_audio_track_instead_of_container_default() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = write_multitrack_fixture(directory.path(), "mka", "pcm_s16le");
+        assert_first_track(decode_with_symphonia(&path).unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libopus"]
+    fn ffmpeg_selects_first_audio_track_instead_of_container_default() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = write_multitrack_fixture(directory.path(), "webm", "libopus");
+        assert_first_track(decode_with_ffmpeg(&path).unwrap());
     }
 }
