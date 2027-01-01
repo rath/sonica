@@ -41,9 +41,12 @@ fn brush(p: vec2<f32>, time: f32, seed: f32) -> vec3<f32> {
 @fragment fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let resolution = ink.geometry.xy;
     let aspect = resolution / min(resolution.x, resolution.y);
-    let dt = ink.geometry.z;
+    let impact = ink.audio.w;
+    let follow = ink.motion.z;
+    let activity = min(1.0, ink.motion.x * 1.8 + impact + follow * 0.5);
+    let dt = ink.geometry.z * activity;
     let seed = (ink.geometry.w % 997.0) * 0.0063;
-    let time = ink.motion.y * 0.85;
+    let time = ink.motion.y * 1.12;
     let portrait = resolution.y > resolution.x;
     let point = (in.uv - 0.5) * aspect;
     let p = select(point, point.yx, portrait);
@@ -73,11 +76,16 @@ fn brush(p: vec2<f32>, time: f32, seed: f32) -> vec3<f32> {
             sin(phase - time * 0.52) * 0.16);
         let q = p - center;
         let spin = select(1.0, -1.0, i % 2 == 1);
-        velocity += vec2<f32>(-q.y, q.x) * exp(-dot(q,q) * 17.0) * spin * (1.05 + ink.audio.x * 1.4);
+        velocity += vec2<f32>(-q.y, q.x) * exp(-dot(q,q) * 17.0) * spin * (0.85 + ink.audio.x * 1.6 + follow * 1.35);
     }
+    // A pressure front from the center pushes pigment outward on attacks.
+    // The delayed current pulls the folds back through the spinning eddies.
+    let radial_offset = (length(p) - 0.33) / 0.24;
+    let surge = exp(-radial_offset * radial_offset);
+    velocity += p * surge * (impact * 1.35 - follow * 0.67);
     // Ease the current near the paper edges to avoid clamped streaks.
     let edge = max(abs(p.y), abs(p.x) / extent);
-    velocity *= (0.38 + ink.motion.x) * (1.0 - smoothstep(0.34, 0.485, edge));
+    velocity *= (0.48 + ink.motion.x) * (1.0 - smoothstep(0.32, 0.485, edge));
     let source_uv = in.uv - select(velocity, velocity.yx, portrait) * dt / aspect;
     let texel = 1.0 / resolution;
     let center = sample_dye(source_uv);
@@ -85,8 +93,8 @@ fn brush(p: vec2<f32>, time: f32, seed: f32) -> vec3<f32> {
         + sample_dye(source_uv - vec2<f32>(texel.x, 0.0))
         + sample_dye(source_uv + vec2<f32>(0.0, texel.y))
         + sample_dye(source_uv - vec2<f32>(0.0, texel.y));
-    var dye = mix(center, neighbors * 0.25, 0.028) * exp(-dt * 0.22);
-    let pulse = 0.15 + ink.motion.x * 0.21 + ink.audio.z * 0.45 + ink.audio.w * 0.24;
+    var dye = mix(center, neighbors * 0.25, 0.022 * activity) * exp(-dt * 0.36);
+    let pulse = 0.18 + ink.motion.x * 0.23 + ink.audio.z * 0.38 + impact * 0.48;
     let fresh = brush(stroke, time, seed);
     dye += dt * pulse * fresh * fresh;
     return vec4<f32>(clamp(dye, vec3<f32>(0.0), vec3<f32>(3.0)), 1.0);

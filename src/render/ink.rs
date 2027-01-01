@@ -25,16 +25,17 @@ struct Drivers {
 }
 
 impl Drivers {
-    fn from_frame(frame: &FrameUniforms, scene: &SceneUniforms) -> Self {
+    fn from_scene(scene: &SceneUniforms) -> Self {
+        let [bass, mid, high, level] = scene.dynamics;
+        let [impact, follow, elapsed, _] = scene.rhythm;
         Self {
-            audio: [
-                frame.bass,
-                frame.high,
-                frame.spectral_flux,
-                frame.beat_intensity,
-            ],
-            motion: [scene.motion[0], scene.motion[1], frame.time, 0.0],
+            audio: [bass, high, mid, impact],
+            motion: [level, elapsed, follow, 0.0],
         }
+    }
+
+    fn at_rest(self) -> bool {
+        self.motion[0] == 0.0 && self.motion[2] == 0.0 && self.audio[3] == 0.0
     }
 
     fn interpolate(self, next: Self, fraction: f64) -> Self {
@@ -295,7 +296,7 @@ impl InkSimulation {
             // sampling history. The next tick overwrites the other target.
             self.current = 0;
         }
-        let current_drivers = Drivers::from_frame(frame, scene);
+        let current_drivers = Drivers::from_scene(scene);
         let previous_drivers = if plan.reset {
             current_drivers
         } else {
@@ -303,7 +304,11 @@ impl InkSimulation {
         };
         // Keep the latest endpoint even when high output FPS yields no tick.
         self.previous_drivers = Some(current_drivers);
-        if plan.steps == 0 {
+        // The seed stroke must exist even when the recording opens in
+        // silence. Hold it without advecting or fading until the first sound.
+        if plan.steps == 0
+            || (!plan.reset && previous_drivers.at_rest() && current_drivers.at_rest())
+        {
             return;
         }
 
@@ -527,14 +532,16 @@ mod tests {
             frame: index,
             fps: fps as f32,
             time,
-            bass: drivers.audio[0],
-            high: drivers.audio[1],
-            spectral_flux: drivers.audio[2],
-            beat_intensity: drivers.audio[3],
             ..Default::default()
         };
         let scene = SceneUniforms {
-            motion: drivers.motion,
+            dynamics: [
+                drivers.audio[0],
+                drivers.audio[2],
+                drivers.audio[1],
+                drivers.motion[0],
+            ],
+            rhythm: [drivers.audio[3], drivers.motion[2], drivers.motion[1], 0.0],
             ..Default::default()
         };
         let mut commands = gpu.device.create_command_encoder(&Default::default());
@@ -598,6 +605,44 @@ mod tests {
 
     #[test]
     #[ignore = "requires a GPU adapter"]
+    fn silence_holds_the_seed_and_the_last_pigment_until_sound_returns() -> Result<()> {
+        let gpu = super::super::gpu::GpuContext::new(None)?;
+        let mut simulation = InkSimulation::new(&gpu.device, 96, 64)?;
+        let silence = |simulation: &mut InkSimulation, index| {
+            let frame = FrameUniforms {
+                frame: index,
+                fps: 60.0,
+                time: index as f32 / 60.0,
+                ..Default::default()
+            };
+            let mut commands = gpu.device.create_command_encoder(&Default::default());
+            simulation.advance(&mut commands, &gpu.queue, &frame, &SceneUniforms::default());
+            gpu.queue.submit([commands.finish()]);
+        };
+        silence(&mut simulation, 0);
+        let seed = read_state(&gpu, &simulation)?;
+        assert!(state_values(&seed)
+            .chunks_exact(4)
+            .any(|rgba| rgba[0] > 0.1));
+        silence(&mut simulation, 1);
+        assert_eq!(simulation.current(), 1);
+        assert_eq!(read_state(&gpu, &simulation)?, seed);
+
+        draw_linear_frame(&gpu, &mut simulation, 2, 60);
+        silence(&mut simulation, 3);
+        let settled = read_state(&gpu, &simulation)?;
+        let index = simulation.current();
+        assert_ne!(settled, seed);
+        silence(&mut simulation, 4);
+        assert_eq!(simulation.current(), index);
+        assert_eq!(read_state(&gpu, &simulation)?, settled);
+        draw_linear_frame(&gpu, &mut simulation, 5, 60);
+        assert_ne!(read_state(&gpu, &simulation)?, settled);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a GPU adapter"]
     fn skipped_ticks_preserve_state_and_rate_changes_reseed_both_targets() -> Result<()> {
         let gpu = super::super::gpu::GpuContext::new(None)?;
         let mut simulation = InkSimulation::new(&gpu.device, 96, 64)?;
@@ -650,7 +695,8 @@ mod tests {
         let gpu = super::super::gpu::GpuContext::new(None)?;
         let mut simulation = InkSimulation::new(&gpu.device, 96, 64)?;
         let scene = SceneUniforms {
-            motion: [0.7, 0.0, 0.0, 0.0],
+            dynamics: [0.5, 0.4, 0.3, 0.7],
+            rhythm: [0.2, 0.0, 0.0, 0.0],
             ..Default::default()
         };
         let draw = |simulation: &mut InkSimulation, frame_index, fps| {
@@ -658,10 +704,6 @@ mod tests {
                 frame: frame_index,
                 fps: fps as f32,
                 time: frame_index as f32 / fps as f32,
-                bass: 0.5,
-                high: 0.3,
-                spectral_flux: 0.4,
-                beat_intensity: 0.2,
                 ..Default::default()
             };
             let mut commands = gpu.device.create_command_encoder(&Default::default());
